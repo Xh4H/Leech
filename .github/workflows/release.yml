@@ -27,6 +27,11 @@ jobs:
     steps:
       - if: runner.os == 'Linux'
         run: apt-get update -qq && apt-get install -y -qq --no-install-recommends ca-certificates clang curl gcc git libc6-dev lld openssl python3
+      # Without these the binary needs glibc 2.36, and AVX2 on x86-64. They cost no measurable speed.
+      - if: runner.os == 'Linux'
+        run: |
+          echo BLOOD_NO_RELR=1 >> "$GITHUB_ENV"
+          echo BLOOD_CPU=generic >> "$GITHUB_ENV"
       # The end-to-end tests need openssl 3.4 or newer, and macOS comes with LibreSSL.
       - if: runner.os == 'macOS'
         run: |
@@ -60,9 +65,25 @@ jobs:
           path: leech-${{ matrix.name }}.tar.gz
           if-no-files-found: error
 
+  # The oldest system the README promises.
+  old-linux:
+    needs: build
+    strategy:
+      matrix:
+        include:
+          - { name: linux-x86_64, runner: ubuntu-24.04 }
+          - { name: linux-arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    container: ubuntu:22.04
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: leech-${{ matrix.name }}
+      - run: tar -xzf leech-*.tar.gz && leech-*/leech -h
+
   publish:
     if: github.event_name == 'push'
-    needs: build
+    needs: [build, old-linux]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
