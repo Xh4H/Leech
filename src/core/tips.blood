@@ -88,7 +88,7 @@ pub fn Outcome.tips(o: Outcome) -> Vec<Tip> {
 
 /// The end of a run in one JSON object.
 pub fn put_summary(s: Stats, ns: u64, paused: u64, stopped: str, tips: Vec<Tip>, mut out: std.bytes.Bytes) {
-    out.push_str("{\"replies\":${s.replies},\"hits\":${s.hits},\"failed\":${s.failed},\"ms\":${ns / 1_000_000},\"pipeline\":${s.depth},\"sent_again\":${s.put_back},\"paused_ms\":${paused / 1_000_000},\"out_of_scope\":${s.outside},\"stopped\":")
+    out.push_str("{\"schema\":$SCHEMA,\"replies\":${s.replies},\"hits\":${s.hits},\"failed\":${s.failed},\"ms\":${ns / 1_000_000},\"pipeline\":${s.depth},\"sent_again\":${s.put_back},\"paused_ms\":${paused / 1_000_000},\"bytes\":${s.bytes},\"out_of_scope\":${s.outside},\"stopped\":")
     std.json.push_str(mut out, stopped)
     out.push_str(",\"tips\":[")
     for k in 0..tips.len() {

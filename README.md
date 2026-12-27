@@ -24,7 +24,7 @@ bin/leech -u http://host/FUZZ -w words.txt -ic -e .php,.bak -ac -rate 200
 bin/leech -u http://host/login -d 'user=admin&pass=FUZZ' -w pass.txt -fc 401
 ```
 
-Run `bin/leech -h` for every flag.
+Run `bin/leech -h` for every flag, or `bin/leech -help-json` for the same as JSON.
 
 ## For scripts and LLM agents
 
@@ -34,13 +34,15 @@ Run `bin/leech -h` for every flag.
 bin/leech -json -u http://host/FUZZ -w words.txt 2>totals.txt
 ```
 
-The last line on stderr is then a JSON object with the totals:
+`-help-json` prints every flag with its value, default and choices, and the meaning of the exit codes, all as JSON. [schema/v1.json](schema/v1.json) is a JSON Schema for everything leech prints as JSON. The `schema` field says which version applies. New fields can appear without a new version, so ignore what you do not know.
+
+With `-json`, the last line on stderr is a JSON object with the totals:
 
 ```json
-{"replies":6000,"hits":600,"failed":0,"ms":6703,"pipeline":1,"sent_again":0,"paused_ms":0,"out_of_scope":0,"stopped":"","tips":[{"code":"waiting","text":"a reply took 22 ms on average, ...","try":"-p auto"}]}
+{"schema":1,"replies":6000,"hits":600,"failed":0,"ms":6703,"pipeline":1,"sent_again":0,"paused_ms":0,"bytes":1127400,"out_of_scope":0,"stopped":"","tips":[{"code":"waiting","text":"a reply took 22 ms on average, ...","try":"-p auto"}]}
 ```
 
-`stopped` is empty after a whole scan, and otherwise `interrupted`, `throttled` (see [Going easy on the target](#going-easy-on-the-target)) or the flag that ended it, such as `-sf`. `pipeline` is the most requests that were in flight on one connection. `sent_again` counts requests repeated after a pause, `paused_ms` is how long those pauses were in all, and `out_of_scope` counts redirects that `-scope` kept leech from following. With `-s` this line is left out unless words failed or the scan stopped early. Exit codes: 0 done, 1 leech stopped itself, 2 it could not run or finish (with the reason in plain text), 130 interrupted.
+`stopped` is empty after a whole scan, and otherwise `interrupted`, `throttled` (see [Going easy on the target](#going-easy-on-the-target)) or the flag that ended it, such as `-sf`. `pipeline` is the most requests that were in flight on one connection. `sent_again` counts requests repeated after a pause, `paused_ms` is how long those pauses were in all, `bytes` is what went over the wire both ways, and `out_of_scope` counts redirects that `-scope` kept leech from following. With `-s` this line is left out unless words failed or the scan stopped early. Exit codes: 0 done, 1 leech stopped itself, 2 it could not run or finish (with the reason in plain text), 130 interrupted.
 
 Without `-json` the tips are lines on stderr that start with `tip: `. There are three at most, none after a scan that went well, and `-s` turns them off:
 
@@ -109,7 +111,7 @@ bin/leech -u https://app.example.com/FUZZ -w words.txt -r -scope 'app.example.co
 
 `example.com` means that host alone and `*.example.com` every name below it. A host that is not named is still in scope if it resolves to an address or block on the list, and leech then connects to that address only. Ports do not matter. A redirect to a host that is out of scope is not followed, and the redirect itself is judged like any reply. If that only shows once the name is looked up, the word counts as failed. Scope is about connections: a `Host` header given with `-H` is not checked. Without `-scope`, `-r` follows redirects anywhere, as in ffuf.
 
-`-dry-run` checks the flags, wordlists and scope, prints how many requests the scan would send, and connects to nothing. What `-r`, `-recursion` and `-replay-proxy` add cannot be known in advance. With `-json` it prints `{"requests":15,"may_grow":false,"least_seconds":0}`, where `least_seconds` follows from `-rate`.
+`-dry-run` checks the flags, wordlists and scope, prints how many requests the scan would send, and connects to nothing. What `-r`, `-recursion` and `-replay-proxy` add cannot be known in advance. With `-json` it prints `{"schema":1,"requests":15,"may_grow":false,"over_budget":false,"least_seconds":0}`, where `over_budget` says that `-maxreq` would end the scan early and `least_seconds` follows from `-rate`.
 
 ## Going easy on the target
 
@@ -117,7 +119,7 @@ leech has no rate limit unless you set one, and it can overwhelm a small server.
 
 When the target answers 429 Too Many Requests, or 503 with a `Retry-After` header, all connections pause and those words are sent again afterwards. The pause is as long as `Retry-After` says. Without that header it is up to 1 s, and up to twice as long each time a pause did not help, with some chance in it so that several scans do not return at once. leech stops with exit code 1 when six pauses in a row did not help or when the target asks for more than 120 s. ffuf has nothing like it and counts a 429 as a miss. To get that back, ask for the status: `-mc all` or `-mc 200,429` treats 429 as a result.
 
-`-sf` stops the scan when more than 95% of recent replies are 403 Forbidden, which usually means you are blocked. It needs more than 50 replies first, and older replies count for less, so it also notices a block that starts late. `-se` stops when twice as many tries in a row fail as there are connections (at least 50). `-sa` turns on both, and also stops when more than 20% of recent replies are 429 Too Many Requests. `-maxtime N` stops after N seconds. `-maxtime-job N` spends at most N seconds on each directory or sniper position, then moves on to the next. A 429 counts here even if its word is sent again. Whenever leech stops itself, the hits so far are saved and the exit code is 1.
+`-sf` stops the scan when more than 95% of recent replies are 403 Forbidden, which usually means you are blocked. It needs more than 50 replies first, and older replies count for less, so it also notices a block that starts late. `-se` stops when twice as many tries in a row fail as there are connections (at least 50). `-sa` turns on both, and also stops when more than 20% of recent replies are 429 Too Many Requests. `-maxreq N` never sends more than N requests, counting retries, redirects, `-ac` and replays. The last ones still get their replies. `-maxdata SIZE` stops once that many bytes, such as `500K`, `20M` or `1G`, were sent and received. It can go over by what is read at once, 64 KB per thread, and drops the replies still under way. `-maxtime N` stops after N seconds. `-maxtime-job N` spends at most N seconds on each directory or sniper position, then moves on to the next. A 429 counts here even if its word is sent again. Whenever leech stops itself, the hits so far are saved and the exit code is 1.
 
 ## Proxies
 
@@ -161,11 +163,12 @@ The application shares the `leech` namespace. Run Blood commands from the reposi
 | Path | Contents |
 |---|---|
 | [src/main.blood](src/main.blood) | CLI entry point, options and job setup |
-| [src/core/](src/core/) | Worker engine, wordlists, filters, result output, `-p auto`, pauses, scope and tips |
+| [src/core/](src/core/) | Worker engine, wordlists, filters, result output, `-p auto`, pauses, scope, tips and help |
 | [src/http/](src/http/) | Request templates, response parsing, redirects and decompression |
 | [src/http/h2/](src/http/h2/) | HTTP/2 framing and HPACK |
 | [src/transport/](src/transport/) | Proxy connections and TLS 1.2 |
 | [src/leech_tests.blood](src/leech_tests.blood) | Blood unit tests |
+| [schema/](schema/) | JSON Schema of the output |
 | [tests/e2e.py](tests/e2e.py) | End-to-end tests with local servers |
 | [bench/](bench/) | Benchmark driver and macOS server |
 | [vendor/](vendor/) | Vendored TLS package, patch and update script |

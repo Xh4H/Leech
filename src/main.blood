@@ -1,69 +1,5 @@
 namespace leech
 
-const USAGE: str = """
-    leech: a fast, small web fuzzer
-
-      leech -u http://host/FUZZ -w words.txt [options]
-
-      -u URL        http or https target, with FUZZ where the word goes (path or query)
-      -w FILE[:KEY] wordlist, one word per line (- reads stdin), for KEY instead of FUZZ
-                    (repeatable, or separated by commas)
-      -mode MODE    how several lists combine (clusterbomb)
-                    clusterbomb: every combination, pitchfork: line by line together,
-                    sniper: one list, tried at each §marked§ position in turn
-      -request FILE read the request from a file, such as one saved from Burp
-      -request-proto P        http or https, for -request (https)
-      -H 'N: V'     add a header, may hold FUZZ (repeatable)
-      -b 'N=V; M=W' add cookies, may hold FUZZ (repeatable)
-      -X METHOD     request method (GET, or POST with -d)
-      -d DATA       request body, may hold FUZZ
-      -r            follow redirects, up to 10 per word
-      -recursion    scan the directories that turn up too; -u must end in FUZZ
-      -recursion-depth N      how deep to go (0, no limit)
-      -recursion-strategy S   default: words that redirect to themselves plus /
-                              greedy: every match
-      -e .php,.bak  also try each word with these extensions
-      -ic           ignore comments in the wordlist
-      -rate N       requests per second at most (no limit)
-      -ac           learn what a miss looks like from random words, and filter it out
-      -t N          connections (40)
-      -x URL        proxy: http://host:port or socks5://host:port, with user:password@ if needed
-      -replay-proxy URL       send the matches once more, through this proxy
-      -p N          requests in flight per connection, HTTP pipelining (1)
-                    auto: raise it up to 16 while that is faster and the target keeps up
-      -threads N    worker threads (1)
-      -k            accept any https certificate
-      -cacert FILE  trust the PEM certificates in FILE instead of the system's
-      -timeout N    seconds to wait for a reply (10)
-      -sf           stop when more than 95% of recent replies are 403 Forbidden
-      -se           stop when the target no longer answers
-      -sa           both of these, and stop when more than 20% are 429 Too Many Requests
-      -scope LIST   connect to these servers only, redirects included: hosts, *.domains,
-                    addresses and blocks such as 10.0.0.0/8, separated by commas
-      -dry-run      check the flags and count the requests, but send nothing
-      -maxtime N    stop after N seconds
-      -maxtime-job N  spend at most N seconds on each directory or sniper position
-      -http2        use HTTP/2 if an https server offers it
-      -mc CODES     match status codes, such as 200,300-399 or all
-                    (200-299,301,302,307,401,403,405,500)
-      -ms, -mw, -ml N,N-N   match by size, words or lines
-      -mr REGEX     match headers and body, may hold FUZZ
-                    (-mc is off if only others are given)
-      -mmode MODE   or: any one match is enough, and: all are needed (or)
-      -fc CODES     filter out status codes
-      -fs, -fw, -fl N,N-N   filter out by size, words or lines
-      -fr REGEX     filter out by headers and body, may hold FUZZ
-      -fmode MODE   or: any one filter drops it, and: all are needed (or)
-      -o FILE       also write the matches to FILE
-      -of FORMAT    json or csv (json)
-      -od DIR       save the request and reply of every match in DIR
-      -v            show the full URL, redirect target and file of every match
-      -c            colour the matches by status
-      -json         print matches as JSON lines, and the totals as JSON on stderr
-      -s            print only the words that matched, without totals and tips
-
-    """
-
 struct Usage {
     why: str
 }
@@ -94,6 +30,8 @@ struct Options {
     max_job_seconds: u64 = 0
     h2: bool = false
     max_seconds: u64 = 0
+    max_requests: u64 = 0
+    max_data: u64 = 0
     replay: Option<Proxy>
     follow: bool = false
     recursion: Recursion = .Off
@@ -119,6 +57,12 @@ priv fn number(flag: str, text: str, low: u64, high: u64) -> u64 fails { Usage }
     let n = std.num.parse_u64(text) ?? (high + 1)
     if n < low || n > high { fail Usage { why: "$flag needs a number from $low to $high" } }
     n
+}
+
+/// Reads a number of bytes such as `500K`, in units of 1024.
+priv fn bytes_of(flag: str, text: str) -> u64 fails { Usage } {
+    let unit: u64 = if text.ends_with("K") { 1 << 10 } else if text.ends_with("M") { 1 << 20 } else if text.ends_with("G") { 1 << 30 } else { 1 }
+    unit * number(flag, if unit > 1 { text[0..text.len() - 1] } else { text }, 1, 1_000_000_000)?
 }
 
 /// Reads a choice between two words. True for the second.
@@ -297,6 +241,8 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
             "-replay-proxy" => { o.replay = .Some(proxy_of(flag, v)?) },
             "-scope" => { o.scope = try { Scope.parse(v)? } catch { BadRequest { why } => fail Usage { why: "-scope: $why" } } },
             "-maxtime-job" => { o.max_job_seconds = number(flag, v, 1, 100_000_000)? },
+            "-maxreq" => { o.max_requests = number(flag, v, 1, MAX_COUNT)? },
+            "-maxdata" => { o.max_data = bytes_of(flag, v)? },
             "-maxtime" => { o.max_seconds = number(flag, v, 1, 100_000_000)? },
             "-H" => o.headers.push(v),
             "-b" => cookies.push(v),
@@ -629,11 +575,12 @@ priv fn rehearse(o: Options, bases: Vec<Base>, origin: Origin) -> u8 needs { std
     let n: u64 = if o.calibrate { PROBE_GROUPS * 2 } else { 0 }
     for b in bases { n += b.reading.total() }
     let more = o.follow || o.recursion != .Off || o.replay is .Some(_)
-    let seconds = if o.rate > 0 { n / o.rate } else { 0 }
+    let over = o.max_requests > 0 && n > o.max_requests
+    let seconds = if o.rate > 0 { (if over { o.max_requests } else { n }) / o.rate } else { 0 }
     let line = if o.json {
-        "{\"requests\":$n,\"may_grow\":$more,\"least_seconds\":$seconds}\n"
+        "{\"schema\":$SCHEMA,\"requests\":$n,\"may_grow\":$more,\"over_budget\":$over,\"least_seconds\":$seconds}\n"
     } else {
-        "$n requests to ${origin.authority()}${if more { ", and more for what turns up" } else { "" }}${if seconds > 0 { ", over at least $seconds s" } else { "" }}. Nothing was sent\n"
+        "$n requests to ${origin.authority()}${if more { ", and more for what turns up" } else { "" }}${if over { ", of which -maxreq lets ${o.max_requests} through" } else { "" }}${if seconds > 0 { ", over at least $seconds s" } else { "" }}. Nothing was sent\n"
     }
     try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => return 2 }
     0
@@ -658,6 +605,8 @@ priv fn crew(job: Job, list: [u8], mut board: Board, threads: u64, roots: std.sy
         }
     }
     board = std.sync.Mutex.into_inner(move gate)
+    // Only now, so that the requests under way got their replies.
+    if job.spent.load(.Relaxed) { job.stop.store(true, .Relaxed) }
     let all = Report.new()
     for r in move done {
         if move r is .Some(r) { all.add(move r) } else { all.broke = true }
@@ -763,6 +712,11 @@ priv fn scan(o: Options, move template: Template, move bases: Vec<Base>, list: [
         stop: std.sync.Atomic.new(false),
         cursor: std.sync.Atomic.new(0u64),
         scope: o.scope.clone(),
+        max_requests: o.max_requests,
+        max_data: o.max_data,
+        requests: std.sync.Atomic.new(0u64),
+        data: std.sync.Atomic.new(0u64),
+        spent: std.sync.Atomic.new(false),
         hold: std.sync.Atomic.new(0u64),
         strikes: std.sync.Atomic.new(0u64),
         paused: std.sync.Atomic.new(0u64),
@@ -800,6 +754,7 @@ priv fn calibrate(o: Options, mut job: Job, list: [u8], roots: std.sync.Shared<t
     let board = Board { live: false, total: 0, began: 0 }
     let report = pass(o, mut job, words, mut board, 1, roots)?
     if report.broke { fail Usage { why: "a worker stopped early during -ac" } }
+    if job.stop.load(.Relaxed) && job.over() is .Some(h) { fail Usage { why: "stopped by ${h.name()} during -ac" } }
     if board.halt == .Throttled { fail Usage { why: too_busy(board) } }
     for g in 0..PROBE_GROUPS {
         let group: Vec<Response> = []
@@ -841,6 +796,7 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         .Err(e) => fail Usage { why: e.why },
     }
     let ns = std.perf.now_ns() - began
+    if board.halt == .No && job.over() is .Some(h) { board.halt = h }
     if job.live { std.sys.Stdio.write_err_bytes(CLEAR_LINE) ?? () }
     let finished = !job.stop.load(.Relaxed)
     let sum = all.stats
@@ -895,6 +851,14 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         },
         .Throttled => {
             std.sys.Stdio.eprintln("leech: ${too_busy(board)}")
+            return 1
+        },
+        .Requests => {
+            std.sys.Stdio.eprintln("leech: stopped by -maxreq after ${o.max_requests} requests")
+            return 1
+        },
+        .Data => {
+            std.sys.Stdio.eprintln("leech: stopped by -maxdata after ${job.data.load(.Relaxed)} bytes")
             return 1
         },
         .Time => {
@@ -1015,8 +979,12 @@ priv fn check_output(path: str) needs { std.sys.Fs } fails { Usage } {
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let args = std.os.args()
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        std.sys.Stdio.eprintln(USAGE)
+        std.sys.Stdio.eprintln(usage())
         return if args.is_empty() { 2 } else { 0 }
+    }
+    if args[0] == "-help-json" || args[0] == "--help-json" {
+        try { std.sys.Stdio.write_out(help_json())? } catch { std.sys.IoError { .. } => return 2 }
+        return 0
     }
     try {
         provide { std.tasks.PoolTasks } { run(parse(args)?)? }

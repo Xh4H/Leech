@@ -9,11 +9,37 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 # Python lets 5 connections wait. Linux makes any more than that try again after a second.
 ThreadingHTTPServer.request_queue_size = 256
 
-LEECH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin/leech")
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LEECH = os.path.join(ROOT, "bin/leech")
+with open(f"{ROOT}/schema/v1.json", encoding="utf-8") as schema:
+    SCHEMA = json.load(schema)
 MISS = b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n%s\r\nno\n"
 HIT = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx y\nz"
 WORDS = [f"w{i}" for i in range(2000)]
 WANT = sorted(w for w in WORDS if w.endswith("7"))
+
+
+def wrong(value, rule, at="$"):
+    """What in `value` is not as schema/v1.json says, which has to name every field, or None."""
+    if isinstance(rule, str):
+        rule = SCHEMA["$defs"][rule]
+    if "$ref" in rule:
+        return wrong(value, rule["$ref"].split("/")[-1], at)
+    kinds = {"object": dict, "array": list, "string": str, "integer": int, "boolean": bool, "null": type(None)}
+    allowed = [rule["type"]] if isinstance(rule.get("type"), str) else rule.get("type", [])
+    if allowed and type(value) not in [kinds[k] for k in allowed]:
+        return f"{at} is {value!r}"
+    if ("const" in rule and value != rule["const"]) or value not in rule.get("enum", [value]) or ("minimum" in rule and value < rule["minimum"]):
+        return f"{at} is {value!r}"
+    if isinstance(value, list):
+        return next(filter(None, (wrong(v, rule["items"], f"{at}[{i}]") for i, v in enumerate(value))), None)
+    if isinstance(value, dict):
+        known, rest = rule.get("properties", {}), rule.get("additionalProperties")
+        if missing := [k for k in rule.get("required", []) if k not in value]:
+            return f"{at} lacks {missing}"
+        if not rest and set(value) - set(known):
+            return f"{at} has more: {set(value) - set(known)}"
+        return next(filter(None, (wrong(v, known.get(k, rest), f"{at}.{k}") for k, v in value.items())), None)
 
 
 def talk_h2(c, mode, log):
@@ -312,11 +338,12 @@ def json_lines(tmp, args=()):
     s.close()
     rows = sorted((json.loads(l) for l in p.stdout.splitlines()), key=lambda r: r["position"])
     with open(path) as f:
-        ok = rows == json.load(f)["results"] and len(rows) == len(WANT) + 4
+        whole = json.load(f)
+        ok = rows == whole["results"] and len(rows) == len(WANT) + 4 and not wrong(whole, "file") and not any(wrong(r, "match") for r in rows)
     if "-s" in args:
         return "-json -s", None if ok and not p.stderr else f"{len(rows)} rows, {p.stderr}"
     end = json.loads(p.stderr.splitlines()[-1])
-    ok = ok and p.returncode == 0 and (end["replies"], end["hits"], end["failed"], end["stopped"], end["tips"]) == (len(words), len(rows), 0, "", [])
+    ok = ok and p.returncode == 0 and (end["replies"], end["hits"], end["failed"], end["stopped"], end["tips"]) == (len(words), len(rows), 0, "", []) and not wrong(end, "totals") and end["bytes"] > 100 * len(words)
     return f"-json {' '.join(args)}", None if ok else f"exit {p.returncode}, {len(rows)} rows, {p.stderr}"
 
 
@@ -388,6 +415,8 @@ def tipped(tmp, status, args, codes):
     plain, lines, quiet = (subprocess.run([*cmd, *more], input=words, capture_output=True, text=True, timeout=45) for more in ([], ["-json"], ["-s"]))
     server.shutdown()
     tips = json.loads(lines.stderr.splitlines()[-1])["tips"]
+    if problem := wrong(json.loads(lines.stderr.splitlines()[-1]), "totals"):
+        return f"tips for {status} {' '.join(args)}", problem
     said = [l[5:] for l in plain.stderr.splitlines() if l.startswith("tip: ")]
     ok = [t["code"] for t in tips] == codes and len(said) == len(codes) and "tip:" not in plain.stdout and not quiet.stderr
     ok = ok and not re.search("ignore|evil|run this", plain.stderr + lines.stderr) and all(t["try"] in t["text"] for t in tips)
@@ -985,8 +1014,53 @@ def rehearsed(tmp, args, want, more=False):
     plain, lines = (subprocess.run([*cmd, *a], input="# note\na\nb\nc", capture_output=True, text=True, timeout=45) for a in ([], ["-json"]))
     s.close()
     end = json.loads(lines.stdout)
-    ok = plain.returncode == lines.returncode == 0 and not log and plain.stdout.startswith(f"{want} requests to 127.0.0.1:{port}") and (end["requests"], end["may_grow"]) == (want, more)
+    ok = plain.returncode == lines.returncode == 0 and not log and plain.stdout.startswith(f"{want} requests to 127.0.0.1:{port}") and (end["requests"], end["may_grow"], end["over_budget"]) == (want, more, "-maxreq" in args) and not wrong(end, "dry_run")
     return f"-dry-run {' '.join(args)}", None if ok else f"{plain} {lines} {len(log)} requests"
+
+
+def described():
+    """-help-json names every flag that leech reads, and no other."""
+    end = json.loads(subprocess.run([LEECH, "--help-json"], capture_output=True, text=True, timeout=45).stdout)
+    names, problem = [f["flag"] for f in end["flags"]], wrong(end, "help")
+    with open(f"{ROOT}/src/main.blood", encoding="utf-8") as f:
+        text = f.read()
+    read = set(re.findall(r'^            "(-[a-zA-Z0-9-]+)" =>', text, re.M)) | set(re.findall(r'if flag == "(-[a-zA-Z0-9-]+)" \{', text))
+    if set(names) - {"-h", "-help-json"} != read or len(names) != len(set(names)):
+        problem = problem or f"flags differ: {set(names) ^ read}"
+    for f in end["flags"]:
+        if f["flag"] in ("-h", "-help-json"):
+            continue
+        p = subprocess.run([LEECH, f["flag"], *(["?"] if f["value"] else [])], capture_output=True, text=True, timeout=45)
+        # A switch gets on to the next complaint, and a list of choices is complete.
+        if p.returncode != 2 or "unknown flag" in p.stderr or (not f["value"] and "are required" not in p.stderr) or any(c not in p.stderr for c in f["choices"]):
+            problem = problem or f"{f['flag']}: {p.stderr}"
+    with open(f"{ROOT}/package.blood") as f:
+        if f'version: "{end["version"]}"' not in f.read():
+            problem = problem or f"version {end['version']}"
+    totals = SCHEMA["$defs"]["totals"]["properties"]
+    if end["stopped"] != totals["stopped"]["enum"] or end["tips"] != totals["tips"]["items"]["properties"]["code"]["enum"]:
+        problem = problem or "stopped or tips differ from the schema"
+    shown = subprocess.run([LEECH, "-h"], capture_output=True, text=True, timeout=45).stderr
+    return "-help-json", problem or next((f"{n} is not in -h" for n in names if f"\n  {n} " not in shown), None)
+
+
+def budgeted(tmp, args, code, most, ctx=None, mode="plain", words=600):
+    """-maxreq is never passed, and every request that was sent gets its reply."""
+    p, log = scan(tmp, mode, "\n".join(WORDS[:words]), "-json", "-t", "8", *args, ctx=ctx)
+    # scan() passes -s, which leaves the totals out after a whole scan.
+    end = json.loads(p.stderr.splitlines()[-1]) if p.stderr else {"replies": words, "stopped": ""}
+    sent = [w for _, w in log]
+    hits = sorted(json.loads(l)["input"]["FUZZ"] for l in p.stdout.splitlines())
+    ok = p.returncode == code and len(sent) == most and end["replies"] == most and end["stopped"] == ("-maxreq" if code else "") and hits == sorted(w for w in sent if w.endswith("7"))
+    return f"{' '.join(args)} {mode}", None if ok else f"exit {p.returncode}, {len(sent)} sent, {len(hits)} hits, {p.stderr}"
+
+
+def metered(tmp, args, ctx=None):
+    """-maxdata ends a scan of 200 KB replies soon after the limit."""
+    p, log = scan(tmp, "big", "\n".join(WORDS), "-json", "-t", "4", "-maxdata", "3M", *args, ctx=ctx)
+    end = json.loads(p.stderr.splitlines()[-1])
+    ok = p.returncode == 1 and end["stopped"] == "-maxdata" and 3 << 20 <= end["bytes"] < (3 << 20) + 65536 * 4 and p.stdout and len(log) < 400
+    return f"-maxdata {' '.join(args)}", None if ok else f"exit {p.returncode}, {len(log)} requests, {p.stderr}"
 
 
 def redacted(tmp):
@@ -1145,7 +1219,9 @@ def main():
                 pool.submit(halted, tmp, "dies", ["-se", "-threads", "3"], 1, "stopped by -se", 330, 600),
             ]
             more += [pool.submit(scoped, tmp, *one) for one in (("localhost", 0, False), ("localhost,127.0.0.1", 0, True), ("127.0.0.0/8", 0, True), ("*.localhost,10.0.0.0/8", 2, False, "localhost", "localhost is outside -scope"), ("localhost", 2, False, "127.0.0.1", "127.0.0.1 is outside -scope"))]
-            more += [pool.submit(rehearsed, tmp, *one) for one in (([], 4), (["-ic", "-e", ".php,.bak", "-ac"], 15), (["-ic", "-r", "-rate", "1"], 3, True))]
+            more += [pool.submit(rehearsed, tmp, *one) for one in (([], 4), (["-ic", "-e", ".php,.bak", "-ac"], 15), (["-ic", "-r", "-rate", "1"], 3, True), (["-maxreq", "2"], 4))]
+            more += [pool.submit(described), pool.submit(metered, tmp, []), pool.submit(metered, tmp, ["-threads", "3", *ca], leaf), pool.submit(refused, tmp, ["-maxdata", "5X"], "-maxdata needs"), pool.submit(refused, tmp, ["-ac", "-maxreq", "3"], "stopped by -maxreq during -ac")]
+            more += [pool.submit(budgeted, tmp, *one) for one in ((["-maxreq", "250"], 1, 250), (["-maxreq", "250", "-p", "8", "-threads", "3"], 1, 250), (["-maxreq", "250", "-rate", "2000"], 1, 250), (["-maxreq", "600"], 0, 600), (["-maxreq", "250", "-http2", *ca], 1, 250, new, "h2 plain"))]
             more += [pool.submit(redacted, tmp), pool.submit(refused, tmp, ["-scope", "10.0.0.0/33"], "not an address block"), pool.submit(refused, tmp, ["-dry-run", "-scope", "a.test"], "outside -scope")]
             more += [pool.submit(refused, tmp, ["-w", "x"], "two wordlists for FUZZ"), pool.submit(refused, tmp, ["-mode", "sniper"], "instead of FUZZ"), pool.submit(refused, tmp, ["-request", "/nowhere"], "cannot read request file")]
             more += [pool.submit(refused, tmp, ["-mr", "("], "-mr cannot use"), pool.submit(refused, tmp, ["-of", "xml"], "json or csv"), pool.submit(refused, tmp, ["-ms", "9-3"], "-ms needs"), pool.submit(refused, tmp, ["-o", "/nowhere/x"], "cannot write")]

@@ -32,7 +32,7 @@ python3 tests/e2e.py
 
 - New behaviour needs a case in `tests/e2e.py`, which runs the real binary against local servers, including broken ones. Use `src/leech_tests.blood` for parsers and pure logic.
 - After touching `src/core/engine.blood`, `src/http/` or `src/transport/`, time it against the previous build: `python3 bench/run.py` (macOS only). Rivals come from `PATH`: `brew install ffuf feroxbuster gobuster`. Interleave runs, report medians, and check that every word was sent and every hit came back.
-- Update the usage text in `src/main.blood` and the README with any flag change.
+- Update the flag table in `src/core/help.blood` and the README with any flag change, and `schema/v1.json` with any change to the JSON output.
 
 ## How it works
 
@@ -52,6 +52,6 @@ python3 tests/e2e.py
 
 ## Releases
 
-Set `version` in `package.blood`, commit, then push a matching `vX.Y.Z` tag. `.github/workflows/release.yml` builds, tests and publishes. Start it by hand for a trial run without publishing. Keep `BLOOD_NO_RELR` and `BLOOD_CPU=generic` on Linux: without them the binaries fail on Ubuntu 22.04 and on processors without AVX2.
+Set `version` in `package.blood` and `VERSION` in `src/core/help.blood`, commit, then push a matching `vX.Y.Z` tag. `.github/workflows/release.yml` builds, tests and publishes. Start it by hand for a trial run without publishing. Keep `BLOOD_NO_RELR` and `BLOOD_CPU=generic` on Linux: without them the binaries fail on Ubuntu 22.04 and on processors without AVX2.
 
 The Blood version is set in both workflows, `README.md`, this file and `vendor/tls/VERSION`. Change them together.

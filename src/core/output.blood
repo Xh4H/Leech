@@ -212,6 +212,9 @@ pub enum Halt {
     Busy
     /// The target refuses more requests, and pauses do not help.
     Throttled
+    /// A budget is spent: -maxreq or -maxdata.
+    Requests
+    Data
     Time
     /// Only this wordlist pass is over its time.
     JobTime
@@ -225,6 +228,8 @@ pub fn Halt.name(h: Halt) -> str {
         .Failing => "-se",
         .Busy => "-sa",
         .Throttled => "throttled",
+        .Requests => "-maxreq",
+        .Data => "-maxdata",
         .Time => "-maxtime",
     }
 }
