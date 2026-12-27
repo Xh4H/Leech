@@ -1,0 +1,85 @@
+namespace leech
+
+/// A block of addresses, such as 10.0.0.0/8.
+@derive(Copy)
+priv struct Net {
+    ip: std.sys.IpAddr
+    bits: u64
+}
+
+/// The servers that may be connected to, from -scope. With no entries that is any.
+pub struct Scope {
+    /// In lower case. One that starts with a dot stands for the names below it.
+    names: Vec<str>
+    nets: Vec<Net>
+}
+
+/// What a host's name alone says.
+@derive(Copy, Eq)
+pub enum Verdict {
+    Inside
+    Outside
+    /// It depends on the address it resolves to.
+    ByAddress
+}
+
+pub fn Scope.new() -> Scope { Scope { names: [], nets: [] } }
+
+priv fn ip_of(text: str) -> Option<std.sys.IpAddr> {
+    try { .Some(std.sys.IpAddr.parse(text)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Whether the first `bits` bits of `a` and `b` agree.
+priv fn agree(a: [u8], b: [u8], bits: u64) -> bool {
+    for k in 0..bits { if (a[k / 8] ^ b[k / 8]) & (128u8 >> (k % 8).to_u8()) != 0 { return false } }
+    true
+}
+
+priv fn Net.holds(net: Net, ip: std.sys.IpAddr) -> bool {
+    match (net.ip, ip) {
+        (.V4(a), .V4(b)) => agree(a.octets(), b.octets(), net.bits),
+        (.V6(a), .V6(b)) => agree(a.octets(), b.octets(), net.bits),
+        _ => false,
+    }
+}
+
+/// Reads a list such as `example.com,*.example.com,10.0.0.0/8`.
+pub fn Scope.parse(text: str) -> Scope fails { BadRequest } {
+    let s = Scope.new()
+    for part in text.split(",") {
+        let entry = part.trim().lower()
+        let slash = entry.find("/") ?? entry.len()
+        if ip_of(entry[0..slash]) is .Some(ip) {
+            let most: u64 = if ip is .V4(_) { 32 } else { 128 }
+            let bits = if slash == entry.len() { most } else { std.num.parse_u64(entry[slash + 1..]) ?? 999 }
+            if bits > most { fail BadRequest { why: "$entry is not an address block" } }
+            s.nets.push(Net { ip: ip, bits: bits })
+            continue
+        }
+        let name: str = if entry.starts_with("*.") { entry[1..].clone() } else { entry.clone() }
+        let raw: [u8] = name
+        let last = if std.bytes.rfind_byte(raw, '.') is .Some(dot) { dot + 1 } else { 0 }
+        let ok = last < raw.len()
+        // Something like 10.1 or 010.0.0.1 is an address to some and a name to others.
+        let numeric = true
+        for k in 0..raw.len() {
+            let c = raw[k]
+            let digit = c >= '0' && c <= '9'
+            if !(digit || (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '.') { ok = false }
+            if k >= last && !digit { numeric = false }
+        }
+        if !ok || numeric { fail BadRequest { why: "'$entry' is not a host, *.domain, address or address block" } }
+        s.names.push(name)
+    }
+    s
+}
+
+/// Judges `host`, which is in lower case.
+pub fn Scope.judge(s: Scope, host: str) -> Verdict {
+    if s.names.is_empty() && s.nets.is_empty() { return .Inside }
+    if ip_of(host) is .Some(ip) { return if s.has_address(ip) { .Inside } else { .Outside } }
+    for n in s.names { if host == n || (n.starts_with(".") && host.len() > n.len() && host.ends_with(n)) { return .Inside } }
+    if s.nets.is_empty() { .Outside } else { .ByAddress }
+}
+
+pub fn Scope.has_address(s: Scope, ip: std.sys.IpAddr) -> bool { s.nets.any({ n => n.holds(ip) }) }

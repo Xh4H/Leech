@@ -661,3 +661,46 @@ test "tips follow from the numbers, and a good run gets none" {
     assert advice(Stats { hits: 100, ..fine }, [(153, 91)], [Range { low: 0, high: 20 }, Range { low: 7, high: 7 }], true) == ["mostly_same_size -fs 0-20,7,153"]
     assert advice(Stats { hits: 3900, ..fine }, [(5, 1900), (6, 2000)], [], true) == ["mostly_matches -ac"]
 }
+
+priv fn asked(head: str) -> u64 { retry_after(head) ?? 999 }
+
+test "Retry-After is read as seconds or as a date" {
+    assert asked("Retry-After: 7\r\n") == 7 && asked("X: 1\r\n") == 999
+    let date = "Date: Wed, 31 Dec 2025 23:59:50 GMT\r\nRetry-After: "
+    assert asked("${date}Thu, 01 Jan 2026 00:00:20 GMT\r\n") == 30
+    assert asked("${date}Wed, 31 Dec 2025 00:00:00 GMT\r\n") == 0
+    // Damaged ones, and a date with nothing to count from.
+    for bad in ["", "-1", "soon", "99999999999999999999999", "Thu, 01 Jan 9999 00:00:20 GMT", "Thu, 99 Jan 2026 00:00:20 GMT", "Thu, 01 Foo 2026 00:00:20 GMT", "Thu, 01 Jan 20\u{e9}6 00:00:20 GMT"] {
+        assert asked("${date}$bad\r\n") == 999
+    }
+    assert asked("Retry-After: Thu, 01 Jan 2026 00:00:20 GMT\r\n") == 999
+}
+
+test "pauses double, vary, and are never shorter than asked" {
+    let s: u64 = 1_000_000_000
+    for noise in [0u64, 123_456_789, std.u64.MAX] {
+        for k in 1..MAX_STRIKES + 1 {
+            let most = s << k - 1
+            let got = pause_ns(k, 0, noise)
+            assert got >= most / 2 && got < most
+        }
+        assert pause_ns(1, 9, noise) >= 9 * s && pause_ns(1, 9, noise) < 10 * s
+        // A target that keeps asking for less than it needs.
+        assert pause_ns(6, 1, noise) >= 16 * s
+    }
+    assert pause_ns(1, 0, 0) != pause_ns(1, 0, 1)
+}
+
+test "the scope takes in what it names and nothing else" {
+    let s = Scope.parse("Example.com, *.api.test,10.0.0.0/8,192.168.1.7,fd00::/9")?
+    for host in ["example.com", "a.api.test", "a.b.api.test", "10.255.0.1", "192.168.1.7"] { assert s.judge(host) == .Inside }
+    for host in ["11.0.0.1", "192.168.1.6"] { assert s.judge(host) == .Outside }
+    // These could still resolve to an address inside.
+    for host in ["www.example.com", "example.com.evil.test", "notexample.com", "api.test", "xapi.test", "10.1", "167772161"] { assert s.judge(host) == .ByAddress }
+    assert s.has_address(std.sys.IpAddr.parse("fd7f::1")?) && !s.has_address(std.sys.IpAddr.parse("fd80::1")?) && !s.has_address(std.sys.IpAddr.parse("::ffff:10.0.0.1")?)
+    let named = Scope.parse("example.com")?
+    assert named.judge("example.com") == .Inside && named.judge("www.example.com") == .Outside && named.judge("10.0.0.1") == .Outside
+    assert Scope.new().judge("any.test") == .Inside
+    assert Scope.parse("0.0.0.0/0")?.judge("9.9.9.9") == .Inside
+    for bad in ["", "a,,b", "10.0.0.0/33", "10.0.0.0/x", "10.1", "http://a.test", "a.test:80", "a.test/x", "*", "*.", "a b"] { assert (try Scope.parse(bad)).is_err() }
+}

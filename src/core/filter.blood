@@ -41,8 +41,8 @@ pub struct Filter {
     /// Statuses that can still be a hit. Other replies are read past and not examined.
     open: Vec<bool>
     keep: Keep
-    /// Statuses whose headers are kept: possible hits if anything needs them, and redirects if
-    /// `chasing`.
+    /// Statuses whose headers are kept: possible hits if anything needs them, redirects if
+    /// `chasing`, and the two that can say when to come back.
     peek: Vec<bool>
     chasing: bool
 }
@@ -122,7 +122,7 @@ priv fn Filter.settle(mut f: Filter) {
         let possible = f.matching.codes[c] || any_code || (m && !f.matching.every)
         let dropped = f.dropping.codes[c] && !(d && f.dropping.every)
         open.push(possible && !dropped)
-        peek.push((f.keep != .Nothing && open[c]) || (f.chasing && c >= 300 && c < 400))
+        peek.push((f.keep != .Nothing && open[c]) || (f.chasing && c >= 300 && c < 400) || c == 429 || c == 503)
     }
     f.open = move open
     f.peek = move peek

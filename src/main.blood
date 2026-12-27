@@ -38,6 +38,9 @@ const USAGE: str = """
       -sf           stop when more than 95% of recent replies are 403 Forbidden
       -se           stop when the target no longer answers
       -sa           both of these, and stop when more than 20% are 429 Too Many Requests
+      -scope LIST   connect to these servers only, redirects included: hosts, *.domains,
+                    addresses and blocks such as 10.0.0.0/8, separated by commas
+      -dry-run      check the flags and count the requests, but send nothing
       -maxtime N    stop after N seconds
       -maxtime-job N  spend at most N seconds on each directory or sniper position
       -http2        use HTTP/2 if an https server offers it
@@ -108,6 +111,8 @@ struct Options {
     colours: bool = false
     json: bool = false
     dir: str = ""
+    scope: Scope
+    dry: bool = false
 }
 
 priv fn number(flag: str, text: str, low: u64, high: u64) -> u64 fails { Usage } {
@@ -159,6 +164,27 @@ priv fn proxy_of(flag: str, url: str) -> Proxy fails { Usage } {
     try { Proxy.parse(url)? } catch { BadRequest { why } => fail Usage { why: "$flag: $why" } }
 }
 
+/// The command line for the output file, without what logs in somewhere.
+priv fn told(args: Vec<str>) -> str {
+    let out: Vec<str> = ["leech"]
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        let flag: str = if i == 0 { "" } else { args[i - 1].clone() }
+        if flag == "-b" {
+            a = "***"
+        } else if flag == "-H" {
+            let name = a[0..a.find(":") ?? a.len()].clone()
+            if ["auth", "cookie", "token", "key", "secret", "session", "password"].any({ w => name.lower().contains(w) }) { a = "$name: ***" }
+        } else if flag == "-x" || flag == "-replay-proxy" {
+            let raw: [u8] = a
+            let from = (a.find("://") ?? 0) + 3
+            if std.bytes.rfind_byte(raw, '@') is .Some(at) && at >= from { a = "${a[0..from]}***${a[at..]}" }
+        }
+        out.push(a)
+    }
+    std.text.join(out, " ")
+}
+
 priv fn parse(args: Vec<str>) -> Options fails { Usage } {
     let o = Options {
         headers: [],
@@ -168,7 +194,8 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
         replay: .None,
         matching: Tests.new(),
         dropping: Tests.new(),
-        command: "leech ${std.text.join(args, " ")}",
+        command: told(args),
+        scope: Scope.new(),
     }
     let match_codes: str = ""
     // As in ffuf, any other matcher takes the place of the default status codes.
@@ -201,6 +228,10 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
         }
         if flag == "-json" {
             o.json = true
+            continue
+        }
+        if flag == "-dry-run" {
+            o.dry = true
             continue
         }
         if flag == "-ic" {
@@ -264,6 +295,7 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
             },
             "-x" => { o.proxy = .Some(proxy_of(flag, v)?) },
             "-replay-proxy" => { o.replay = .Some(proxy_of(flag, v)?) },
+            "-scope" => { o.scope = try { Scope.parse(v)? } catch { BadRequest { why } => fail Usage { why: "-scope: $why" } } },
             "-maxtime-job" => { o.max_job_seconds = number(flag, v, 1, 100_000_000)? },
             "-maxtime" => { o.max_seconds = number(flag, v, 1, 100_000_000)? },
             "-H" => o.headers.push(v),
@@ -420,10 +452,17 @@ priv fn reach(origin: Origin, o: Options, proxy: Option<Proxy>, roots: std.sync.
     let host = origin.host.clone()
     let (dialed, port) = if proxy is .Some(p) { (p.host.clone(), p.port) } else { (host.clone(), origin.port) }
     let name = tls_name(origin)?
+    let verdict = o.scope.judge(host)
+    if verdict == .Outside { fail Usage { why: "$host is outside -scope" } }
+    if verdict == .ByAddress && proxy is .Some(_) { fail Usage { why: "the proxy looks up $host, so -scope cannot check its address. Add the name to -scope" } }
     let addrs = try {
         std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(dialed)?, port)?
     } catch {
         _ => fail Usage { why: "cannot resolve $dialed" },
+    }
+    if verdict == .ByAddress {
+        addrs = addrs.filter { a => o.scope.has_address(a.ip()) }
+        if addrs.is_empty() { fail Usage { why: "$host is outside -scope" } }
     }
     for a in addrs {
         for old in [false, true] {
@@ -558,7 +597,7 @@ priv fn load_all(o: Options, wanted: Vec<(str, str)>) -> (std.ReadMap, Vec<List>
         lists.push(list_of(o, wanted[0].1, 0, map.len()))
     }
     // Finding words by number takes an index, which a plain run does without.
-    if wanted.len() > 1 || !o.output.is_empty() || o.json || (!o.silent && std.sys.Stdio.is_tty(2)) {
+    if wanted.len() > 1 || !o.output.is_empty() || o.json || o.dry || (!o.silent && std.sys.Stdio.is_tty(2)) {
         for k in 0..lists.len() { lists[k].index(map.view_of(), o.skip_comments) }
     }
     (map, lists)
@@ -573,6 +612,7 @@ priv fn launch(o: Options, specs: Vec<Spec>, list: [u8], lists: Vec<List>) -> u8
     let bases: Vec<Base> = []
     for s in specs { bases.push(base_of(o, s.clone(), lists, 0)?) }
     let template = compiled(bases[0], o.proxy)?
+    if o.dry { return rehearse(o, bases, template.origin())? }
     let roots = std.sync.Shared.new(if template.secure { trusted(o)? } else { tls.TrustStore.new() })
     let done = try scan(o, move template, bases, list, lists, roots)
     std.sync.Shared.release(move roots)
@@ -580,6 +620,23 @@ priv fn launch(o: Options, specs: Vec<Spec>, list: [u8], lists: Vec<List>) -> u8
         .Ok(finished) => finished,
         .Err(e) => fail Usage { why: e.why },
     }
+}
+
+/// Says what a scan would send, for -dry-run.
+priv fn rehearse(o: Options, bases: Vec<Base>, origin: Origin) -> u8 needs { std.sys.Stdio } fails { Usage } {
+    for b in bases { let _ = compiled(b, o.proxy)? }
+    if o.scope.judge(origin.host) == .Outside { fail Usage { why: "${origin.host} is outside -scope" } }
+    let n: u64 = if o.calibrate { PROBE_GROUPS * 2 } else { 0 }
+    for b in bases { n += b.reading.total() }
+    let more = o.follow || o.recursion != .Off || o.replay is .Some(_)
+    let seconds = if o.rate > 0 { n / o.rate } else { 0 }
+    let line = if o.json {
+        "{\"requests\":$n,\"may_grow\":$more,\"least_seconds\":$seconds}\n"
+    } else {
+        "$n requests to ${origin.authority()}${if more { ", and more for what turns up" } else { "" }}${if seconds > 0 { ", over at least $seconds s" } else { "" }}. Nothing was sent\n"
+    }
+    try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => return 2 }
+    0
 }
 
 /// The name a TLS server has to prove, or `.None` for plain http.
@@ -705,6 +762,10 @@ priv fn scan(o: Options, move template: Template, move bases: Vec<Base>, list: [
         stop_fd: -1,
         stop: std.sync.Atomic.new(false),
         cursor: std.sync.Atomic.new(0u64),
+        scope: o.scope.clone(),
+        hold: std.sync.Atomic.new(0u64),
+        strikes: std.sync.Atomic.new(0u64),
+        paused: std.sync.Atomic.new(0u64),
     }
     job.aim(way)
     if o.h2 && !way.h2 && !o.silent { std.sys.Stdio.eprintln("leech: ${if job.origin.secure { "the server does not offer HTTP/2" } else { "HTTP/2 needs https" }}, so this uses HTTP/1.1") }
@@ -739,6 +800,7 @@ priv fn calibrate(o: Options, mut job: Job, list: [u8], roots: std.sync.Shared<t
     let board = Board { live: false, total: 0, began: 0 }
     let report = pass(o, mut job, words, mut board, 1, roots)?
     if report.broke { fail Usage { why: "a worker stopped early during -ac" } }
+    if board.halt == .Throttled { fail Usage { why: too_busy(board) } }
     for g in 0..PROBE_GROUPS {
         let group: Vec<Response> = []
         for p in report.hits { if p.word.row / 2 == g { group.push(p.reply) } }
@@ -748,6 +810,10 @@ priv fn calibrate(o: Options, mut job: Job, list: [u8], roots: std.sync.Shared<t
     job.probing = false
     job.reading = move reading
     job.cursor = std.sync.Atomic.new(0u64)
+}
+
+priv fn too_busy(b: Board) -> str {
+    if b.asked > 0 { "stopped: the target asked for a pause of ${b.asked} s, and $MAX_PAUSE s is the most leech waits" } else { "stopped: the target refused more requests even after $MAX_STRIKES pauses in a row" }
 }
 
 /// Calibrates if asked to, runs the wordlist, then again for each directory if recursing, and
@@ -800,12 +866,14 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         }
         if o.json {
             let line = std.bytes.Bytes.new()
-            put_summary(sum, ns, if finished { "" } else { board.halt.name() }, tips, mut line)
+            put_summary(sum, ns, job.paused.load(.Relaxed), if finished { "" } else { board.halt.name() }, tips, mut line)
             std.sys.Stdio.write_err_bytes(line) ?? ()
         } else {
             let rate = sum.replies * 1_000_000 / (ns / 1000 + 1)
             std.sys.Stdio.eprintln("${sum.replies} replies in ${ns / 1_000_000} ms ($rate/s), ${sum.hits} hits, ${sum.failed} words failed")
             if o.auto && !o.silent { std.sys.Stdio.eprintln("-p auto: went up to ${sum.depth} requests in flight per connection") }
+            if sum.put_back > 0 { std.sys.Stdio.eprintln("${sum.put_back} requests sent again, after pauses of ${job.paused.load(.Relaxed) / 1_000_000} ms in all") }
+            if sum.outside > 0 { std.sys.Stdio.eprintln("${sum.outside} redirects not followed, since they lead outside -scope") }
             for t in tips { std.sys.Stdio.eprintln("tip: ${t.text}") }
         }
     }
@@ -823,6 +891,10 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         },
         .Busy => {
             std.sys.Stdio.eprintln("leech: stopped by -sa: more than 20% of recent replies were 429 Too Many Requests")
+            return 1
+        },
+        .Throttled => {
+            std.sys.Stdio.eprintln("leech: ${too_busy(board)}")
             return 1
         },
         .Time => {
@@ -854,6 +926,7 @@ priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8],
     job.depth = 1
     job.follow = false
     job.wary = false
+    job.patient = false
     job.probing = true
     job.stop.store(false, .Relaxed)
     // The wordlist itself is spent.
@@ -862,6 +935,7 @@ priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8],
     let sent = try crew(job, list, mut Board { live: false, total: 0, began: 0 }, threads, roots)
     job.again = []
     job.probing = false
+    job.patient = true
     job.wary = wary
     job.follow = follow
     job.template = move template
@@ -906,7 +980,7 @@ priv fn sweep(o: Options, mut job: Job, mut bases: Vec<Base>, list: [u8], lists:
             if !job.silent { std.sys.Stdio.eprintln("${clear}leech: ${bases[b].spec.url} was cut short by -maxtime-job after ${o.max_job_seconds} s") }
         }
         // Not after Ctrl-C, and not when the target is gone.
-        let wanted = board.halt != .Failing && (board.halt != .No || !job.stop.load(.Relaxed))
+        let wanted = board.halt != .Failing && board.halt != .Throttled && (board.halt != .No || !job.stop.load(.Relaxed))
         if o.replay is .Some(_) && !found.hits.is_empty() && wanted { replay(o, mut job, bases[b], found.hits, list, threads, roots)? }
         found.dirs.sort_by_key({ d => (d.row, d.at, d.ext) })
         let v = Values.new(job.reading)

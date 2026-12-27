@@ -37,10 +37,10 @@ bin/leech -json -u http://host/FUZZ -w words.txt 2>totals.txt
 The last line on stderr is then a JSON object with the totals:
 
 ```json
-{"replies":6000,"hits":600,"failed":0,"ms":6703,"pipeline":1,"stopped":"","tips":[{"code":"waiting","text":"a reply took 22 ms on average, ...","try":"-p auto"}]}
+{"replies":6000,"hits":600,"failed":0,"ms":6703,"pipeline":1,"sent_again":0,"paused_ms":0,"out_of_scope":0,"stopped":"","tips":[{"code":"waiting","text":"a reply took 22 ms on average, ...","try":"-p auto"}]}
 ```
 
-`stopped` is empty after a whole scan, and otherwise `interrupted` or the flag that ended it, such as `-sf`. `pipeline` is the most requests that were in flight on one connection. With `-s` this line is left out unless words failed or the scan stopped early. Exit codes: 0 done, 1 leech stopped itself, 2 it could not run or finish (with the reason in plain text), 130 interrupted.
+`stopped` is empty after a whole scan, and otherwise `interrupted`, `throttled` (see [Going easy on the target](#going-easy-on-the-target)) or the flag that ended it, such as `-sf`. `pipeline` is the most requests that were in flight on one connection. `sent_again` counts requests repeated after a pause, `paused_ms` is how long those pauses were in all, and `out_of_scope` counts redirects that `-scope` kept leech from following. With `-s` this line is left out unless words failed or the scan stopped early. Exit codes: 0 done, 1 leech stopped itself, 2 it could not run or finish (with the reason in plain text), 130 interrupted.
 
 Without `-json` the tips are lines on stderr that start with `tip: `. There are three at most, none after a scan that went well, and `-s` turns them off:
 
@@ -87,23 +87,37 @@ Replies packed with gzip, deflate, Brotli or zstd are unpacked before they are m
 
 ## Redirects and recursion
 
-`-r` follows up to 10 redirects per word and judges the last reply. Redirects on the same server are followed at once. Those to another server, or from http to https, are followed when the pass over the wordlist is done, so their hits show up last. Cookies and credentials are not sent to other domains, but the requests are: leave `-r` off if you may only touch the target.
+`-r` follows up to 10 redirects per word and judges the last reply. Redirects on the same server are followed at once. Those to another server, or from http to https, are followed when the pass over the wordlist is done, so their hits show up last. Cookies and credentials are not sent to other domains, but the requests are: set `-scope` if you may only touch certain servers.
 
 `-recursion` runs the wordlist again under every word that redirects to itself plus a slash, which is how servers answer for a directory. `-recursion-strategy greedy` does so for every match instead. Set `-recursion-depth`, since there is no limit by default. Together with `-r` only `greedy` finds anything, as in ffuf.
 
 ## Saving results
 
-`-o FILE` writes the hits as JSON, or as CSV with `-of csv`, with ffuf's field names and in wordlist order. Ctrl-C stops the scan and still writes what was found. JSON files include the full command line, so treat them as secret if you passed tokens with `-H`.
+`-o FILE` writes the hits as JSON, or as CSV with `-of csv`, with ffuf's field names and in wordlist order. Ctrl-C stops the scan and still writes what was found. JSON files include the command line. In it `***` stands for cookies given with `-b`, proxy logins, and headers whose name suggests a secret, such as `Authorization` or `X-Api-Key`. Secrets in `-u` and `-d`, and the requests that `-od` saves, are kept as they are.
 
 `-od DIR` keeps the request and the reply of every match, up to 5 MiB of its body, in a file of its own, named as ffuf does. The name is in the `resultfile` field of `-o`. `-v` prints the full URL, the redirect target and that file with every match, and `-c` colours matches by status.
 
 On a terminal, leech shows progress on stderr. `-s` turns that off.
 
+## Staying in scope
+
+`-scope` names the only servers leech may connect to. Anything else is refused, whether it is the target or a redirect that `-r` would follow:
+
+```sh
+bin/leech -u https://app.example.com/FUZZ -w words.txt -r -scope 'app.example.com,*.cdn.example.com,10.0.0.0/8'
+```
+
+`example.com` means that host alone and `*.example.com` every name below it. A host that is not named is still in scope if it resolves to an address or block on the list, and leech then connects to that address only. Ports do not matter. A redirect to a host that is out of scope is not followed, and the redirect itself is judged like any reply. If that only shows once the name is looked up, the word counts as failed. Scope is about connections: a `Host` header given with `-H` is not checked. Without `-scope`, `-r` follows redirects anywhere, as in ffuf.
+
+`-dry-run` checks the flags, wordlists and scope, prints how many requests the scan would send, and connects to nothing. What `-r`, `-recursion` and `-replay-proxy` add cannot be known in advance. With `-json` it prints `{"requests":15,"may_grow":false,"least_seconds":0}`, where `least_seconds` follows from `-rate`.
+
 ## Going easy on the target
 
 leech has no rate limit unless you set one, and it can overwhelm a small server. `-rate N` caps requests per second across all connections and threads. Retries count towards it; the six `-ac` requests are paced too.
 
-`-sf` stops the scan when more than 95% of recent replies are 403 Forbidden, which usually means you are blocked. It needs more than 50 replies first, and older replies count for less, so it also notices a block that starts late. `-se` stops when twice as many tries in a row fail as there are connections (at least 50). `-sa` turns on both, and also stops when more than 20% of recent replies are 429 Too Many Requests. `-maxtime N` stops after N seconds. `-maxtime-job N` spends at most N seconds on each directory or sniper position, then moves on to the next. Whenever leech stops itself, the hits so far are saved and the exit code is 1.
+When the target answers 429 Too Many Requests, or 503 with a `Retry-After` header, all connections pause and those words are sent again afterwards. The pause is as long as `Retry-After` says. Without that header it is up to 1 s, and up to twice as long each time a pause did not help, with some chance in it so that several scans do not return at once. leech stops with exit code 1 when six pauses in a row did not help or when the target asks for more than 120 s. ffuf has nothing like it and counts a 429 as a miss. To get that back, ask for the status: `-mc all` or `-mc 200,429` treats 429 as a result.
+
+`-sf` stops the scan when more than 95% of recent replies are 403 Forbidden, which usually means you are blocked. It needs more than 50 replies first, and older replies count for less, so it also notices a block that starts late. `-se` stops when twice as many tries in a row fail as there are connections (at least 50). `-sa` turns on both, and also stops when more than 20% of recent replies are 429 Too Many Requests. `-maxtime N` stops after N seconds. `-maxtime-job N` spends at most N seconds on each directory or sniper position, then moves on to the next. A 429 counts here even if its word is sent again. Whenever leech stops itself, the hits so far are saved and the exit code is 1.
 
 ## Proxies
 
@@ -147,7 +161,7 @@ The application shares the `leech` namespace. Run Blood commands from the reposi
 | Path | Contents |
 |---|---|
 | [src/main.blood](src/main.blood) | CLI entry point, options and job setup |
-| [src/core/](src/core/) | Worker engine, wordlists, filters, result output, `-p auto` and tips |
+| [src/core/](src/core/) | Worker engine, wordlists, filters, result output, `-p auto`, pauses, scope and tips |
 | [src/http/](src/http/) | Request templates, response parsing, redirects and decompression |
 | [src/http/h2/](src/http/h2/) | HTTP/2 framing and HPACK |
 | [src/transport/](src/transport/) | Proxy connections and TLS 1.2 |
