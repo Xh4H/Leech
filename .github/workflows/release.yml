@@ -35,7 +35,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check that the tag matches package.blood
         if: github.ref_type == 'tag'
-        run: grep -qF "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+        run: |
+          grep -qF "version: \"${GITHUB_REF_NAME#v}\"" package.blood
       - name: Install Blood
         run: |
           curl -fsSL --retry 3 -o /tmp/install.sh "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD/tools/install/install.sh"
