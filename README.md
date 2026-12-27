@@ -1,4 +1,4 @@
-# leech
+# ![Leech](assets/leech-banner.png)
 
 A small, fast web fuzzer written in [Blood](https://github.com/anomalyco/blood). It uses ffuf's flags for the common cases. This is an MVP: it speaks HTTP/1.1 over plain TCP, and HTTP/1.1 and HTTP/2 over TLS 1.3 and 1.2. It is tested on macOS (arm64) and Linux (x86-64 and arm64).
 
