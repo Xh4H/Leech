@@ -1,0 +1,26 @@
+name: Feature request
+description: Propose a change to Leech or its documentation.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search [existing issues](https://github.com/Xh4H/Leech/issues) first. Use fictional examples and omit private data.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Explain who encounters the problem and what gets in their way.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would a good outcome look like?
+      description: Describe the behaviour you would expect and any compatibility concerns.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What alternatives have you considered?

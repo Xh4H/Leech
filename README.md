@@ -1,19 +1,39 @@
 # ![Leech](assets/leech-banner.png)
 
-A small, fast web fuzzer written in [Blood](https://github.com/anomalyco/blood). It uses ffuf's flags for the common cases. This is an MVP: it speaks HTTP/1.1 over plain TCP, and HTTP/1.1 and HTTP/2 over TLS 1.3 and 1.2. It is tested on macOS (arm64) and Linux (x86-64 and arm64).
+Leech is a lightweight web fuzzer for Linux and macOS, written in [Blood](https://github.com/anomalyco/blood). It uses familiar ffuf flags and can stream results as JSON.
 
-Only scan systems you have permission to test.
+[Download](#install) · [Usage](#use) · [JSON output](#for-scripts-and-llm-agents) · [Benchmarks](#benchmark) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+Leech is in early development. Only test systems you own or have permission to test.
 
 ## Install
 
-Take the archive for your system from the [releases](https://github.com/Xh4H/Leech/releases) and unpack it. The macOS one needs macOS 15 or newer on Apple silicon. The Linux ones need glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12. The macOS binary is not notarized, so if you download it with a browser, run `xattr -d com.apple.quarantine leech` before the first start.
+**No Blood installation or compiler required.** Choose a prebuilt archive from the [latest release](https://github.com/Xh4H/Leech/releases/latest). Sign in to GitHub with an account that has access to this repository.
 
-To build it yourself, install Blood 0.0.25 and run:
+| System | Processor | Download |
+| --- | --- | --- |
+| Linux, glibc 2.34+ | Intel or AMD 64-bit | [leech-linux-x86_64.tar.gz](https://github.com/Xh4H/Leech/releases/latest/download/leech-linux-x86_64.tar.gz) |
+| Linux, glibc 2.34+ | ARM64 | [leech-linux-arm64.tar.gz](https://github.com/Xh4H/Leech/releases/latest/download/leech-linux-arm64.tar.gz) |
+| macOS 15+ | Apple silicon | [leech-macos-arm64.tar.gz](https://github.com/Xh4H/Leech/releases/latest/download/leech-macos-arm64.tar.gz) |
+
+1. Compare the archive's SHA-256 digest with its entry in [SHA256SUMS.txt](https://github.com/Xh4H/Leech/releases/latest/download/SHA256SUMS.txt) from the same release. Use `sha256sum` on Linux or `shasum -a 256` on macOS.
+2. Extract the archive and open the resulting folder. Run `./leech -h` to check the executable. In the examples below, use `./leech` in place of `bin/leech`.
+
+Ubuntu 22.04 and Debian 12 meet the Linux requirement. The macOS build is not notarized. If Gatekeeper blocks it, review [Apple's guidance](https://support.apple.com/en-us/102445) before proceeding.
+
+<details>
+<summary>Build from source</summary>
+
+Install Blood 0.0.25 and Clang 16+ on Linux or macOS, then run these commands from the repository root.
 
 ```sh
 blood pkg fetch
 blood build -o bin/leech
 ```
+
+See [Contributing](CONTRIBUTING.md) for the test dependencies and checks.
+
+</details>
 
 ## Use
 
@@ -227,6 +247,12 @@ The aim is to cover what people use most in ffuf, gobuster and feroxbuster, with
 
 `vendor/tls` is Blood's `pkg/tls` with `vendor/tls.patch`, which adds the switch behind `-k`. When you move to a new Blood release, rebuild it with `vendor/update-tls.sh VERSION` and run the tests. If the patch no longer applies, the script stops and leaves the old copy in place.
 
+## Contributing
+
+[Report a bug or suggest a change](https://github.com/Xh4H/Leech/issues/new/choose), or read the [contribution guide](CONTRIBUTING.md) before opening a pull request. The [code of conduct](CODE_OF_CONDUCT.md) applies to all project discussions.
+
+For vulnerabilities in Leech, follow the [security policy](SECURITY.md) to report them privately.
+
 ## Licence
 
-MIT, see `LICENSE`. `vendor/tls` is part of Blood and has its own MIT licence.
+Leech is available under the [MIT licence](LICENSE). The vendored Blood TLS library has its own [MIT licence](vendor/tls/LICENSE).
