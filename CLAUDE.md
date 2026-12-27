@@ -52,6 +52,6 @@ python3 tests/e2e.py
 
 ## Releases
 
-Set `version` in `package.blood` and `VERSION` in `src/core/help.blood`, commit, then push a matching `vX.Y.Z` tag. `.github/workflows/release.yml` builds, tests and publishes. Start it by hand for a trial run without publishing. Keep `BLOOD_NO_RELR` and `BLOOD_CPU=generic` on Linux: without them the binaries fail on Ubuntu 22.04 and on processors without AVX2.
+Set `version` in `package.blood` and `VERSION` in `src/core/help.blood`, commit, then push a matching `vX.Y.Z` tag. `.github/workflows/release.yml` builds, tests, attests and publishes. Afterwards run `python3 release/formula.py X.Y.Z` and commit the new `Formula/leech.rb`. Start it by hand for a trial run without publishing. Keep `BLOOD_NO_RELR` and `BLOOD_CPU=generic` on Linux: without them the binaries fail on Ubuntu 22.04 and on processors without AVX2.
 
 The Blood version is set in both workflows, `README.md`, this file and `vendor/tls/VERSION`. Change them together.

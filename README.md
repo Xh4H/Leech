@@ -6,7 +6,24 @@ Only scan systems you have permission to test.
 
 ## Install
 
-Take the archive for your system from the [releases](https://github.com/Xh4H/Leech/releases) and unpack it. The macOS one needs macOS 15 or newer on Apple silicon. The Linux ones need glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12. The macOS binary is not notarized, so if you download it with a browser, run `xattr -d com.apple.quarantine leech` before the first start.
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```sh
+brew tap xh4h/leech https://github.com/Xh4H/Leech
+brew install xh4h/leech/leech
+```
+
+`brew upgrade leech` updates it and `brew uninstall leech` removes it.
+
+Or take the archive for your system from the [releases](https://github.com/Xh4H/Leech/releases) and unpack it. The macOS one needs macOS 15 or newer on Apple silicon. The Linux ones need glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12. The macOS binary is not notarized, so if you download it with a browser, run `xattr -d com.apple.quarantine leech` before the first start.
+
+leech is that one file: put it anywhere on your `PATH`, replace it to update, and delete it to remove it. It keeps no settings or caches.
+
+Releases after 0.2.0 come with a signed record of the commit and workflow that built them, which the [GitHub CLI](https://cli.github.com) checks, and with a list of their parts in `leech.spdx.json`:
+
+```sh
+gh attestation verify leech-linux-x86_64.tar.gz --repo Xh4H/Leech
+```
 
 To build it yourself, install Blood 0.0.25 and run:
 
@@ -179,6 +196,8 @@ The application shares the `leech` namespace. Run Blood commands from the reposi
 | [schema/](schema/) | JSON Schema of the output |
 | [tests/e2e.py](tests/e2e.py) | End-to-end tests with local servers |
 | [bench/](bench/) | Benchmark driver and macOS server |
+| [release/](release/) | Scripts for the list of parts and the Homebrew formula |
+| [Formula/](Formula/) | Homebrew formula |
 | [vendor/](vendor/) | Vendored TLS package, patch and update script |
 
 ## Tests
