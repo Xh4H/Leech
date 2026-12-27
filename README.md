@@ -87,7 +87,7 @@ leech does not read `HTTP_PROXY`, and it cannot use a proxy that itself needs ht
 
 ## HTTPS
 
-leech uses Blood's own TLS 1.3 library, which is unaudited, and its own TLS 1.2 client on top of that library's parts (`tls12.blood`), which is unaudited too.
+leech uses Blood's own TLS 1.3 library, which is unaudited, and its own TLS 1.2 client on top of that library's parts ([tls12.blood](src/transport/tls12.blood)), which is unaudited too.
 
 - **TLS 1.3 first, then 1.2.** leech finds out which one the server has before the scan. With TLS 1.2 it speaks ECDHE with AES-GCM or ChaCha20, which is the modern half. Servers that only have CBC ciphers, RSA key exchange or anything older than TLS 1.2 are refused with a clear message.
 - **Certificates are checked by default**, unlike in ffuf. `-k` accepts any certificate, so whoever sits between you and the target can read and change the traffic. To keep the check for a private target, pass its certificate or CA with `-cacert file.pem`. The name and expiry date must still match. To save a server's certificate:
@@ -96,7 +96,25 @@ leech uses Blood's own TLS 1.3 library, which is unaudited, and its own TLS 1.2 
 openssl s_client -connect host:443 -servername host </dev/null | openssl x509 > file.pem
 ```
 
+## Repository layout
+
+The application shares the `leech` namespace. Run Blood commands from the repository root, where the package and workspace manifests live.
+
+| Path | Contents |
+|---|---|
+| [src/main.blood](src/main.blood) | CLI entry point, options and job setup |
+| [src/core/](src/core/) | Worker engine, wordlists, filters and result output |
+| [src/http/](src/http/) | Request templates, response parsing, redirects and decompression |
+| [src/http/h2/](src/http/h2/) | HTTP/2 framing and HPACK |
+| [src/transport/](src/transport/) | Proxy connections and TLS 1.2 |
+| [tests/unit/](tests/unit/) | Blood unit tests |
+| [tests/e2e.py](tests/e2e.py) | End-to-end tests with local servers |
+| [bench/](bench/) | Benchmark driver and macOS server |
+| [vendor/](vendor/) | Vendored TLS package, patch and update script |
+
 ## Tests
+
+Run `blood test` for the unit suite. The end-to-end suite also needs Python 3.9+, a Unix terminal interface and the OpenSSL 3.4+ command line tool to create temporary certificates.
 
 ```sh
 blood test
