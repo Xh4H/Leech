@@ -6,6 +6,9 @@ import base64, csv, gzip, hashlib, json, os, pty, re, signal, socket, ssl, subpr
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+# Python lets 5 connections wait. Linux makes any more than that try again after a second.
+ThreadingHTTPServer.request_queue_size = 256
+
 LEECH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "bin/leech")
 MISS = b"HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\n%s\r\nno\n"
 HIT = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nx y\nz"
@@ -353,7 +356,6 @@ class Site(ThreadingHTTPServer):
     """A site with redirects and directories. `peer` is the URL of another one."""
 
     daemon_threads = True
-    request_queue_size = 256
     DIRS = {"/adm", "/adm/users", "/adm/users/deep", "/a%20b"}
 
     def __init__(self, peer="", ctx=None):
