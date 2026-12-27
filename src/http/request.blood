@@ -122,7 +122,7 @@ pub fn Spec.compile(s: Spec, keys: Vec<str>, via: Option<str>) -> Template fails
         lit.push_str("Host: $authority\r\n")
     }
     if !has_agent {
-        lit.push_str("User-Agent: leech/0.2\r\n")
+        lit.push_str("User-Agent: leech/0.3\r\n")
     }
     if !body.is_empty() && !has_length {
         let raw: [u8] = body

@@ -187,7 +187,7 @@ pub fn Hop.render(h: Hop, t: Template, v: Values, mut out: std.bytes.Bytes) {
         out.push_str("\r\n")
     }
     if !has_host { out.push_str("Host: ${h.place.origin.authority()}\r\n") }
-    if !has_agent { out.push_str("User-Agent: leech/0.2\r\n") }
+    if !has_agent { out.push_str("User-Agent: leech/0.3\r\n") }
     let body = std.bytes.Bytes.new()
     if has_body && !h.bodiless { put_values(t.body, v, .Raw, mut body) }
     if body.len() > 0 && !has_length { out.push_str("Content-Length: ${body.len()}\r\n") }

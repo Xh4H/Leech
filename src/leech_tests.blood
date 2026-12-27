@@ -66,7 +66,7 @@ priv fn replies(wire: str, step: u64, is_head: bool) -> (Vec<Response>, Fed) {
 
 test "FUZZ fills the path and unsafe bytes are encoded" {
     let got = rendered("http://h:81/a/FUZZ?q=FUZZ#frag", [], "", "x y%2f")?
-    assert got == "GET /a/x%20y%2f?q=x%20y%2f HTTP/1.1\r\nHost: h:81\r\nUser-Agent: leech/0.2\r\n\r\n"
+    assert got == "GET /a/x%20y%2f?q=x%20y%2f HTTP/1.1\r\nHost: h:81\r\nUser-Agent: leech/0.3\r\n\r\n"
 }
 
 test "a query with no path still gets a slash" {
@@ -321,14 +321,14 @@ test "redirected requests change method, host and secrets as ffuf's do" {
     let t = request_for("http://h.test/FUZZ", "POST", ["Host: v.FUZZ", "Cookie: c", "authorization: s", "Content-Type: t", "X: FUZZ"], "d=FUZZ")?
     let near = moved(t, "/n")?
     let kept = Hop.after(.None, t, 307, near.clone(), false)
-    assert text(kept, t)? == "POST /n HTTP/1.1\r\nHost: v.w\r\nCookie: c\r\nauthorization: s\r\nContent-Type: t\r\nX: w\r\nUser-Agent: leech/0.2\r\nContent-Length: 3\r\n\r\nd=w"
+    assert text(kept, t)? == "POST /n HTTP/1.1\r\nHost: v.w\r\nCookie: c\r\nauthorization: s\r\nContent-Type: t\r\nX: w\r\nUser-Agent: leech/0.3\r\nContent-Length: 3\r\n\r\nd=w"
     let plain = Hop.after(.None, t, 302, near.clone(), false)
-    assert text(plain, t)? == "GET /n HTTP/1.1\r\nHost: v.w\r\nCookie: c\r\nauthorization: s\r\nX: w\r\nUser-Agent: leech/0.2\r\n\r\n"
+    assert text(plain, t)? == "GET /n HTTP/1.1\r\nHost: v.w\r\nCookie: c\r\nauthorization: s\r\nX: w\r\nUser-Agent: leech/0.3\r\n\r\n"
     let sub = moved(t, "http://a.h.test/s")?
     assert !Hop.after(.None, t, 302, sub.clone(), true).bare
     let far = moved(t, "http://evilh.test/f")?
     let away = Hop.after(.None, t, 308, far.clone(), true)
-    assert text(away, t)? == "POST /f HTTP/1.1\r\nContent-Type: t\r\nX: w\r\nHost: evilh.test\r\nUser-Agent: leech/0.2\r\nContent-Length: 3\r\n\r\nd=w"
+    assert text(away, t)? == "POST /f HTTP/1.1\r\nContent-Type: t\r\nX: w\r\nHost: evilh.test\r\nUser-Agent: leech/0.3\r\nContent-Length: 3\r\n\r\nd=w"
     // Coming back does not bring the secrets back.
     let back = Hop.after(.Some(away), t, 307, near, true)
     assert back.bare && back.count == 2 && !back.given_host && !back.bodiless
@@ -527,7 +527,7 @@ test "requests for an HTTP proxy name the whole URL" {
     let s = Spec { url: "http://h.test:81/FUZZ", method: "GET", headers: [], body: "" }
     let out = std.bytes.Bytes.new()
     s.compile(["FUZZ"], .Some("L: 1\r\n"))?.render(word_is("w"), mut out)
-    assert out.to_str()? == "GET http://h.test:81/w HTTP/1.1\r\nL: 1\r\nHost: h.test:81\r\nUser-Agent: leech/0.2\r\n\r\n"
+    assert out.to_str()? == "GET http://h.test:81/w HTTP/1.1\r\nL: 1\r\nHost: h.test:81\r\nUser-Agent: leech/0.3\r\n\r\n"
 }
 
 priv fn judged(recent: u64, forbidden: u64, failing: u64) -> Halt {
