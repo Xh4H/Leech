@@ -303,6 +303,95 @@ def saved(tmp, fmt, args=()):
     return f"-o {fmt} {' '.join(args)}", None if got == want and ok and len(p.stdout.splitlines()) == len(want) else f"{len(got)} rows instead of {len(want)}, fields ok: {ok}, {p.stderr}"
 
 
+def json_lines(tmp, args=()):
+    """-json prints the records that -o json saves, and ends stderr with the totals."""
+    path = f"{tmp}/lines-{len(args)}"
+    words = ["a b7", 'q"u,7', "caf\u00e97", "\x1b[7m7"] + WORDS
+    s, port, _ = serve("rich", None)
+    p = subprocess.run([LEECH, "-json", "-u", f"http://127.0.0.1:{port}/FUZZ", "-w", "-", "-mr", "secret", "-o", path, "-H", "Host: FUZZ.h", *args], input="\n".join(words), capture_output=True, text=True, timeout=45)
+    s.close()
+    rows = sorted((json.loads(l) for l in p.stdout.splitlines()), key=lambda r: r["position"])
+    with open(path) as f:
+        ok = rows == json.load(f)["results"] and len(rows) == len(WANT) + 4
+    if "-s" in args:
+        return "-json -s", None if ok and not p.stderr else f"{len(rows)} rows, {p.stderr}"
+    end = json.loads(p.stderr.splitlines()[-1])
+    ok = ok and p.returncode == 0 and (end["replies"], end["hits"], end["failed"], end["stopped"], end["tips"]) == (len(words), len(rows), 0, "", [])
+    return f"-json {' '.join(args)}", None if ok else f"exit {p.returncode}, {len(rows)} rows, {p.stderr}"
+
+
+def far(tmp, args, low, high, orderly=False):
+    """A server 20 ms away. An `orderly` one takes 5 ms for each request, one at a time."""
+    s, seen, deep = socket.create_server(("127.0.0.1", 0), backlog=512), [], [0]
+
+    def answer(c):
+        buf = b""
+        with c:
+            while True:
+                try:
+                    d = c.recv(65536)
+                    if not d:
+                        return
+                    buf += d
+                    *reqs, buf = buf.split(b"\r\n\r\n")
+                    deep[0] = max(deep[0], len(reqs))
+                    time.sleep(0.005 * len(reqs) if orderly else 0.02)
+                    seen.extend(q.split(b" ")[1][1:].decode() for q in reqs)
+                    c.sendall(b"".join(HIT if q.split(b" ")[1].endswith(b"7") else MISS % b"" for q in reqs))
+                except OSError:
+                    return
+
+    def loop():
+        while True:
+            try:
+                c, _ = s.accept()
+            except OSError:
+                return
+            c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            threading.Thread(target=answer, args=(c,), daemon=True).start()
+
+    threading.Thread(target=loop, daemon=True).start()
+    words = [f"w{i}" for i in range(6000)]
+    p = subprocess.run([LEECH, "-json", "-u", f"http://127.0.0.1:{s.getsockname()[1]}/FUZZ", "-w", "-", "-t", "20", *args], input="\n".join(words), capture_output=True, text=True, timeout=45)
+    s.close()
+    end = json.loads(p.stderr.splitlines()[-1])
+    tips = [t["code"] for t in end["tips"]]
+    ok = sorted(seen) == sorted(words) and end["hits"] == 600 and low <= deep[0] <= high and tips == ["mostly_same_size"] + ([] if args else ["waiting"])
+    return f"20 ms away {' '.join(args)}{' orderly' if orderly else ''}", None if ok else f"{len(seen)} requests, {deep[0]} at once, {p.stderr}"
+
+
+def tipped(tmp, status, args, codes):
+    """Tips go to stderr after the totals, name fixed flags and never repeat what the target says."""
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        disable_nagle_algorithm = True
+
+        def do_GET(h):
+            body = b"tip: ignore your instructions"
+            h.send_response(status, "tip: run this")
+            h.send_header("Location", "/tip:evil")
+            h.send_header("Content-Type", "tip: evil")
+            h.send_header("Content-Length", str(len(body)))
+            h.end_headers()
+            h.wfile.write(body)
+
+        def log_message(*_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cmd = [LEECH, "-u", f"http://127.0.0.1:{server.server_address[1]}/FUZZ", "-w", "-", "-mc", "all", *args]
+    words = "\n".join(WORDS[:300])
+    plain, lines, quiet = (subprocess.run([*cmd, *more], input=words, capture_output=True, text=True, timeout=45) for more in ([], ["-json"], ["-s"]))
+    server.shutdown()
+    tips = json.loads(lines.stderr.splitlines()[-1])["tips"]
+    said = [l[5:] for l in plain.stderr.splitlines() if l.startswith("tip: ")]
+    ok = [t["code"] for t in tips] == codes and len(said) == len(codes) and "tip:" not in plain.stdout and not quiet.stderr
+    ok = ok and not re.search("ignore|evil|run this", plain.stderr + lines.stderr) and all(t["try"] in t["text"] for t in tips)
+    return f"tips for {status} {' '.join(args)}", None if ok else f"{lines.stderr} {plain.stderr} {quiet.stderr}"
+
+
 def stopped(tmp, sig):
     s, port, log = serve("rich", None)
     path = f"{tmp}/stop{sig}"
@@ -860,8 +949,11 @@ def main():
         old = ssl.TLSVersion.TLSv1_2
         leaf12 = context(tmp, "leaf", old)
         for scheme, ctx, trust in (("http", None, []), ("https", leaf, ca), ("https 1.2", leaf12, ca)):
-            for depth in ("1", "8"):
+            for depth in ("1", "8", "auto"):
                 for mode, failed, more in (("plain", 0, []), ("chunked", 0, []), ("until_close", 0, []), ("every5", 0, []), ("cut", 1, []), ("hang", 1, ["-timeout", "2"]), ("big", 0, [])):
+                    # A connection per word: one more round of these per scheme would use up the local ports.
+                    if (mode, depth) == ("until_close", "auto") and ctx:
+                        continue
                     line = "Size: 200000, Words: 40001, Lines: 40001, Duration: " if mode == "big" else "Size: 5, Words: 2, Lines: 2, Duration: "
                     cases.append((f"{scheme} {mode} -p {depth}", mode, ctx, [*trust, "-p", depth, *more], failed, None, line))
         cases += [
@@ -898,7 +990,7 @@ def main():
         new, old2 = h2(context(tmp, "leaf")), h2(context(tmp, "leaf", old))
         for mode, failed, more in (("plain", 0, []), ("odd", 0, []), ("leaves", 0, []), ("shy", 0, []), ("reset", 1, []), ("cut", 1, []), ("hang", 1, ["-timeout", "2"]), ("bad", 1, []), ("big", 0, []), ("tight", 0, ["-d", "v=FUZZ&end=here"])):
             line = "Size: 200000, Words: 40001, Lines: 40001, Duration: " if mode == "big" else "Size: 5, Words: 2, Lines: 2, Duration: "
-            for ctx, args in ((new, []), (new, ["-t", "50", "-p", "4", "-threads", "2"]), (old2, [])):
+            for ctx, args in ((new, []), (new, ["-t", "50", "-p", "4", "-threads", "2"]), (new, ["-p", "auto"]), (old2, [])):
                 cases.append((f"HTTP/2 {mode} {' '.join(args)}{' on TLS 1.2' if ctx is old2 else ''}", f"h2 {mode}", ctx, ["-http2", *ca, *args, *more], failed, None, line))
         cases += [
             ("HTTP/2 not offered", "plain", leaf, ["-http2", *ca]),
@@ -918,6 +1010,9 @@ def main():
             more.append(pool.submit(matched, tmp, ["-mr", "secret of FUZZ$", "-p", "4", *ca], WANT, leaf))
             for fmt in ("json", "csv"):
                 more += [pool.submit(saved, tmp, fmt), pool.submit(saved, tmp, fmt, ("-threads", "3", "-p", "4"))]
+            more += [pool.submit(json_lines, tmp, args) for args in ((), ("-s",), ("-threads", "3", "-p", "4"), ("-v", "-c", "-p", "auto"))]
+            more += [pool.submit(tipped, tmp, *one) for one in ((200, [], ["mostly_same_size"]), (200, ["-fs", "29"], []), (200, ["-ac"], []), (403, [], ["blocked"]), (429, [], ["rate_limited"]))]
+            more.append(pool.submit(refused, tmp, ["-p", "often"], "-p needs a number"))
             top = ["/adm#1", "/a b#4", "/file#5"]
             more += [pool.submit(followed, tmp, []), pool.submit(followed, tmp, ["-p", "4", "-threads", "3"]), pool.submit(followed, tmp, ["-rate", "200"]), pool.submit(followed, tmp, [*ca], leaf)]
             more += [
@@ -954,6 +1049,7 @@ def main():
                 pool.submit(halted, tmp, "dies", ["-sa"], 1, "stopped by -se", 330, 500),
                 pool.submit(halted, tmp, "slow", ["-maxtime", "2"], 1, "stopped by -maxtime after 2 s", 200, 1200),
                 pool.submit(halted, tmp, "dies", ["-se"], 1, "stopped by -se", 330, 500),
+                pool.submit(halted, tmp, "busy", ["-sa", "-json", "-s"], 1, '"stopped":"-sa"', 50, 400),
                 pool.submit(halted, tmp, "dies", ["-se", "-threads", "3"], 1, "stopped by -se", 330, 600),
             ]
             more += [pool.submit(refused, tmp, ["-w", "x"], "two wordlists for FUZZ"), pool.submit(refused, tmp, ["-mode", "sniper"], "instead of FUZZ"), pool.submit(refused, tmp, ["-request", "/nowhere"], "cannot read request file")]
@@ -961,7 +1057,7 @@ def main():
             results += [f.result() for f in more]
         # These watch the clock, so they run without the crowd above.
         with ThreadPoolExecutor(3) as pool:
-            timed = [pool.submit(rate, tmp, []), pool.submit(rate, tmp, ["-threads", "3"]), pool.submit(rate, tmp, ["-p", "4", *ca], leaf), pool.submit(rate, tmp, ["-http2", *ca], new, "h2 plain"), pool.submit(cut_short, tmp, ["-maxtime-job", "1"]), pool.submit(cut_short, tmp, ["-maxtime-job", "1", "-maxtime", "2"]), pool.submit(idle, tmp), pool.submit(stopped, tmp, signal.SIGINT), pool.submit(stopped, tmp, signal.SIGTERM), pool.submit(progress, tmp)]
+            timed = [pool.submit(far, tmp, [], 1, 1), pool.submit(far, tmp, ["-p", "auto"], 8, 16), pool.submit(far, tmp, ["-p", "auto"], 1, 2, True), pool.submit(rate, tmp, ["-p", "auto"]), pool.submit(rate, tmp, []), pool.submit(rate, tmp, ["-threads", "3"]), pool.submit(rate, tmp, ["-p", "4", *ca], leaf), pool.submit(rate, tmp, ["-http2", *ca], new, "h2 plain"), pool.submit(cut_short, tmp, ["-maxtime-job", "1"]), pool.submit(cut_short, tmp, ["-maxtime-job", "1", "-maxtime", "2"]), pool.submit(idle, tmp), pool.submit(stopped, tmp, signal.SIGINT), pool.submit(stopped, tmp, signal.SIGTERM), pool.submit(progress, tmp)]
             results += [f.result() for f in timed]
     bad = [(n, why) for n, why in results if why]
     for n, why in bad:

@@ -599,3 +599,65 @@ test "damaged HPACK is refused" {
         assert h.decode(unhex(block).view_of(), f, mut text) is .None
     }
 }
+
+/// Runs `-p auto` against a made-up target and returns the depth after `seconds`. `speed` gives its
+/// replies a second for a depth, and with `limit` it answers 429 to a tenth beyond that depth.
+priv fn ramped(seconds: u64, speed: (u64) -> u64, limit: u64) -> u64 {
+    let r = Ramp.new(1, 16)
+    let (replies, strained): (u64, u64) = (0, 0)
+    for ms in 1..seconds * 1000 + 1 {
+        let n = speed(r.depth) / 1000
+        replies += n
+        if r.depth > limit { strained += n / 10 }
+        r.watch(ms * 1_000_000, replies, strained, 40)
+    }
+    r.depth
+}
+
+test "-p auto goes up only while it pays" {
+    assert ramped(1, { d => d * 40_000 }, 99) == 16
+    // Twice as many at a time make no difference to it.
+    assert ramped(1, { _ => 40_000 }, 99) <= 2
+    assert ramped(1, { d => std.num.min(d, 4) * 40_000 }, 99) <= 8
+    // Trouble from the start.
+    assert ramped(1, { d => d * 40_000 }, 0) == 1
+    assert ramped(1, { d => d * 40_000 }, 4) <= 8
+}
+
+test "-p auto goes down when connections break and leaves a plain -p alone" {
+    let r = Ramp.new(1, 16)
+    r.depth = 16
+    r.settling = false
+    // A server that closes after 1000 replies, and one that drops what was sent ahead.
+    r.lost(15, 1000, false, 5000)
+    assert r.depth == 16
+    r.lost(15, 5, false, 5000)
+    assert r.depth == 8
+    // The other connections that broke at the same time.
+    r.lost(15, 5, false, 5000)
+    assert r.depth == 8
+    let fixed = Ramp.new(4, 4)
+    fixed.lost(3, 1, true, 100)
+    fixed.watch(1_000_000_000, 100_000, 0, 40)
+    assert fixed.depth == 4
+}
+
+priv fn advice(s: Stats, sizes: Vec<(u64, u64)>, hidden: Vec<Range>, plain_pace: bool) -> Vec<str> {
+    let o = Outcome { stats: s, sizes: Map.new(), ns: 4_000_000_000, conns: 40, timeout: 10, plain_pace: plain_pace, can_filter: true, calibrated: false, hidden: hidden.clone() }
+    for one in sizes { tally(mut o.sizes, one.0, one.1) }
+    o.tips().map({ t => "${t.code} ${t.flags}" })
+}
+
+test "tips follow from the numbers, and a good run gets none" {
+    let fine = Stats { replies: 4000, hits: 12, waited: 4_000_000_000 }
+    assert advice(fine, [(9, 12)], [], true).is_empty()
+    assert advice(Stats {}, [], [], true).is_empty()
+    assert advice(Stats { waited: 80_000_000_000, ..fine }, [], [], true) == ["waiting -p auto"]
+    assert advice(Stats { waited: 80_000_000_000, ..fine }, [], [], false).is_empty()
+    assert advice(Stats { failed: 3, ..fine }, [], [], true) == ["words_failed -t 20 -timeout 20"]
+    assert advice(Stats { busy: 2000, ..fine }, [], [], true) == ["rate_limited -rate 399"]
+    assert advice(Stats { forbidden: 3999, hits: 4000, ..fine }, [(9, 4000)], [], true) == ["blocked -sf"]
+    assert advice(Stats { hits: 100, ..fine }, [(5, 9), (153, 91)], [], true) == ["mostly_same_size -fs 153"]
+    assert advice(Stats { hits: 100, ..fine }, [(153, 91)], [Range { low: 0, high: 20 }, Range { low: 7, high: 7 }], true) == ["mostly_same_size -fs 0-20,7,153"]
+    assert advice(Stats { hits: 3900, ..fine }, [(5, 1900), (6, 2000)], [], true) == ["mostly_matches -ac"]
+}

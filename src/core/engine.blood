@@ -12,6 +12,8 @@ pub struct Job {
     conns: u64
     /// Requests in flight on one connection. Above 1 this is HTTP pipelining, or HTTP/2.
     depth: u64
+    /// Start low and let each worker find its depth: see `Ramp`.
+    auto: bool
     /// The two as the user set them, before `Job.aim`.
     most_conns: u64
     most_depth: u64
@@ -19,6 +21,8 @@ pub struct Job {
     silent: bool
     verbose: bool
     colours: bool
+    /// Print hits as JSON lines.
+    json: bool
     /// For -od: where every hit gets a file, if `keep_files`.
     keep_files: bool
     dir: str
@@ -66,10 +70,18 @@ pub struct Stats {
     forbidden: u64 = 0
     /// Replies with status 429.
     busy: u64 = 0
+    /// Replies with status 429 or 503.
+    strained: u64 = 0
+    /// How long all replies took, together.
+    waited: u64 = 0
+    /// The most requests in flight per connection that a worker went for.
+    depth: u64 = 0
 }
 
 pub struct Report {
     stats: Stats
+    /// How many hits had which size, for the tips.
+    sizes: std.Map<u64, u64>
     hits: Vec<Hit>
     dirs: Vec<Word>
     /// Redirects to other servers, still to follow.
@@ -78,13 +90,19 @@ pub struct Report {
     broke: bool
 }
 
-pub fn Report.new() -> Report { Report { stats: Stats {}, hits: [], dirs: [], away: [], broke: false } }
+pub fn Report.new() -> Report { Report { stats: Stats {}, sizes: Map.new(), hits: [], dirs: [], away: [], broke: false } }
 
 pub fn Report.add(mut all: Report, move r: Report) {
-    let Report { stats, hits, dirs, away, broke } = r
+    let Report { stats, sizes, hits, dirs, away, broke } = r
     all.stats.replies += stats.replies
     all.stats.hits += stats.hits
     all.stats.failed += stats.failed
+    all.stats.forbidden += stats.forbidden
+    all.stats.busy += stats.busy
+    all.stats.strained += stats.strained
+    all.stats.waited += stats.waited
+    all.stats.depth = std.num.max(all.stats.depth, stats.depth)
+    for size in sizes.keys_view() { tally(mut all.sizes, size, sizes.lookup(size) ?? 0) }
     all.hits.append_move(move hits)
     all.dirs.append_move(move dirs)
     all.away.append_move(move away)
@@ -216,6 +234,8 @@ pub linear struct Worker {
     answered: bool = false
     unpacker: Unpacker
     last_head: LastHead
+    ramp: Ramp
+    sizes: std.Map<u64, u64>
 }
 
 @derive(Copy)
@@ -273,10 +293,10 @@ priv fn Worker.pick(mut w: Worker, job: Job, list: [u8]) -> Option<Word> {
 /// Whether connections to `job.origin` go through a tunnel.
 priv fn Job.tunnels(job: Job) -> bool { if job.proxy is .Some(p) { p.tunnels(job.origin) } else { false } }
 
-/// Tops slot `i` up to `job.depth` words. Returns false when it has nothing left to wait for.
+/// Tops slot `i` up to `Ramp.depth` words. Returns false when it has nothing left to wait for.
 priv fn Worker.fill(mut w: Worker, i: u64, job: Job, list: [u8]) -> bool {
     let held = job.origin.secure || w.slots[i].ask != .Done
-    while w.slots[i].queue.len() < job.depth && (!job.way.h2 || w.slots[i].mux.open()) {
+    while w.slots[i].queue.len() < w.ramp.depth && (!job.way.h2 || w.slots[i].mux.open()) {
         let .Some(word) = w.next_word(job, list) else { break }
         word.spell(list, job.reading, mut w.name)
         if job.way.h2 {
@@ -309,6 +329,7 @@ priv fn Worker.requeue(mut w: Worker, word: Word, blame: bool) {
 
 /// Closes slot `i` and hands its unanswered words back. Only the oldest one can be at fault.
 priv fn Worker.hang_up(mut w: Worker, i: u64, blame: bool) needs { std.sys.Net } {
+    w.ramp.lost(w.slots[i].queue.len(), w.slots[i].served, blame, w.stats.replies)
     for q in 0..w.slots[i].queue.len() {
         let word = w.slots[i].queue[q]
         w.requeue(word, blame && q == 0)
@@ -571,6 +592,8 @@ priv fn Worker.complete(mut w: Worker, i: u64, q: u64, job: Job, list: [u8]) {
     w.stats.replies += 1
     if r.status == 403 { w.stats.forbidden += 1 }
     if r.status == 429 { w.stats.busy += 1 }
+    if r.status == 429 || r.status == 503 { w.stats.strained += 1 }
+    w.stats.waited += w.now - word.sent_at
     if !job.filter.open[r.status] {
         w.slots[i].kept.clear()
         return
@@ -588,14 +611,19 @@ priv fn Worker.complete(mut w: Worker, i: u64, q: u64, job: Job, list: [u8]) {
     let content_type = header_value(head, "Content-Type")
     let file = if job.keep_files && !job.probing { w.keep_file(i, word, r, job) } else { "" }
     w.slots[i].kept.clear()
+    let hit = Hit { word: word, reply: r, content_type: content_type, location: location, ns: ns, file: file }
     if !job.probing {
         w.stats.hits += 1
+        if !job.silent { tally(mut w.sizes, r.size, 1) }
         if job.recursion == .Greedy { w.dirs.push(word) }
-        w.show(r, ns, job, location, file)
+        if job.json {
+            put_record(hit, job.template.url, job.template.shown_host, job.reading, w.name, list, mut w.out)
+            w.out.push_byte('\n')
+        } else {
+            w.show(r, ns, job, hit.location, hit.file)
+        }
     }
-    if job.saving || job.probing {
-        w.hits.push(Hit { word: word, reply: r, content_type: content_type, location: location, ns: ns, file: file })
-    }
+    if job.saving || job.probing { w.hits.push(move hit) }
 }
 
 /// Queues the file that -od writes for a hit: the request, then the reply. Returns its name, which
@@ -868,7 +896,7 @@ priv fn Worker.pace(mut w: Worker, job: Job, list: [u8]) needs { std.sys.Net, st
         if w.slots[i].fd < 0 || w.slots[i].dialing { continue }
         // Pipelined words wait for each other, so only HTTP/2 adds to those under way.
         let busy = w.slots[i].queue.len()
-        if busy > 0 && (!job.way.h2 || busy >= job.depth || !w.slots[i].mux.open()) { continue }
+        if busy > 0 && (!job.way.h2 || busy >= w.ramp.depth || !w.slots[i].mux.open()) { continue }
         if w.has_work() && !w.may_send(job) { return }
         if w.fill(i, job, list) {
             if busy == 0 { w.slots[i].deadline = w.now + job.timeout_ns }
@@ -921,6 +949,8 @@ pub fn client_of(name: tls.ServerName, roots: std.sync.Shared<tls.TrustStore>, p
 /// One worker: its own poller and connections, run until the wordlist is spent. It is number
 /// `k` of `crew`, which decides its share of the seeds and its turn under a rate limit.
 pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mutex<Board>, k: u64, crew: u64) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    // As many requests at a time as without -p, to begin with.
+    let least = if job.auto { std.num.min(std.num.max(job.most_conns / job.conns, 1), job.depth) } else { job.depth }
     let w = Worker {
         slots: [],
         tunnels: Vec.new_linear(),
@@ -940,6 +970,8 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
         told: Stats {},
         unpacker: Unpacker.new(),
         last_head: LastHead.new(),
+        ramp: Ramp.new(least, job.depth),
+        sizes: Map.new(),
     }
     let s = k
     while s < job.seeds.len() {
@@ -979,6 +1011,9 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
                 }
                 w.on_event(ev, job, list, client)
             }
+            // A rate limit sets the pace by itself.
+            if job.auto && job.gap_ns == 0 { w.ramp.watch(w.now, w.stats.replies, w.stats.strained, job.conns) }
+            w.stats.depth = std.num.max(w.stats.depth, w.ramp.depth)
             let tick = w.now >= sweep_at
             if tick {
                 sweep_at = w.now + TICK_NS
@@ -1023,7 +1058,7 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
 }
 
 priv fn Worker.finish(move w: Worker, broke: bool) -> Report {
-    let Worker { files: _, tunnels, stats, hits, dirs, away, unpacker: _, last_head: _, failing: _, failing_told: _, answered: _, hops: _, spare: _, told: _, next_at: _, name: _, slots: _, open: _, claim: _, drained: _, retries: _, poll: _, now: _, redial_at: _, out: _ } = w
+    let Worker { files: _, tunnels, stats, hits, dirs, away, unpacker: _, last_head: _, ramp: _, sizes, failing: _, failing_told: _, answered: _, hops: _, spare: _, told: _, next_at: _, name: _, slots: _, open: _, claim: _, drained: _, retries: _, poll: _, now: _, redial_at: _, out: _ } = w
     Vec.drain_with(move tunnels) { move t => t.end() }
-    Report { stats, hits, dirs, away, broke }
+    Report { stats, sizes, hits, dirs, away, broke }
 }

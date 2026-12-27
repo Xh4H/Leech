@@ -30,6 +30,7 @@ const USAGE: str = """
       -x URL        proxy: http://host:port or socks5://host:port, with user:password@ if needed
       -replay-proxy URL       send the matches once more, through this proxy
       -p N          requests in flight per connection, HTTP pipelining (1)
+                    auto: raise it up to 16 while that is faster and the target keeps up
       -threads N    worker threads (1)
       -k            accept any https certificate
       -cacert FILE  trust the PEM certificates in FILE instead of the system's
@@ -55,7 +56,8 @@ const USAGE: str = """
       -od DIR       save the request and reply of every match in DIR
       -v            show the full URL, redirect target and file of every match
       -c            colour the matches by status
-      -s            print only the words that matched
+      -json         print matches as JSON lines, and the totals as JSON on stderr
+      -s            print only the words that matched, without totals and tips
 
     """
 
@@ -76,6 +78,7 @@ struct Options {
     body: str = ""
     conns: u64 = 40
     depth: u64 = 1
+    auto: bool = false
     threads: u64 = 1
     timeout: u64 = 10
     cacert: str = ""
@@ -103,6 +106,7 @@ struct Options {
     silent: bool = false
     verbose: bool = false
     colours: bool = false
+    json: bool = false
     dir: str = ""
 }
 
@@ -195,6 +199,10 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
             o.colours = true
             continue
         }
+        if flag == "-json" {
+            o.json = true
+            continue
+        }
         if flag == "-ic" {
             o.skip_comments = true
             continue
@@ -269,7 +277,10 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
             "-e" => { o.exts = v.split(",") },
             "-rate" => { o.rate = number(flag, v, 1, 100_000_000)? },
             "-t" => { o.conns = number(flag, v, 1, 65536)? },
-            "-p" => { o.depth = number(flag, v, 1, 256)? },
+            "-p" => {
+                o.auto = v == "auto"
+                o.depth = if o.auto { AUTO_DEPTH } else { number(flag, v, 1, 256)? }
+            },
             "-threads" => { o.threads = number(flag, v, 1, 256)? },
             "-timeout" => { o.timeout = number(flag, v, 1, 3600)? },
             "-cacert" => { o.cacert = v },
@@ -547,7 +558,7 @@ priv fn load_all(o: Options, wanted: Vec<(str, str)>) -> (std.ReadMap, Vec<List>
         lists.push(list_of(o, wanted[0].1, 0, map.len()))
     }
     // Finding words by number takes an index, which a plain run does without.
-    if wanted.len() > 1 || !o.output.is_empty() || (!o.silent && std.sys.Stdio.is_tty(2)) {
+    if wanted.len() > 1 || !o.output.is_empty() || o.json || (!o.silent && std.sys.Stdio.is_tty(2)) {
         for k in 0..lists.len() { lists[k].index(map.view_of(), o.skip_comments) }
     }
     (map, lists)
@@ -667,7 +678,7 @@ priv fn scan(o: Options, move template: Template, move bases: Vec<Base>, list: [
     let job = Job {
         origin: template.origin(),
         template: move template,
-        filter: Filter.new(o.matching.clone(), o.dropping.clone(), Peek { hits: !o.output.is_empty() || o.verbose, bodies: !o.dir.is_empty(), redirects: o.follow || o.recursion == .Directories }),
+        filter: Filter.new(o.matching.clone(), o.dropping.clone(), Peek { hits: !o.output.is_empty() || o.verbose || o.json, bodies: !o.dir.is_empty(), redirects: o.follow || o.recursion == .Directories }),
         follow: o.follow,
         recursion: o.recursion,
         seeds: [],
@@ -679,10 +690,12 @@ priv fn scan(o: Options, move template: Template, move bases: Vec<Base>, list: [
         depth: 0,
         most_conns: (conns + threads - 1) / threads,
         most_depth: o.depth,
+        auto: o.auto,
         timeout_ns: o.timeout * 1_000_000_000,
         silent: o.silent,
         verbose: o.verbose,
         colours: o.colours,
+        json: o.json,
         keep_files: !o.dir.is_empty(),
         dir: o.dir.clone(),
         gap_ns: if o.rate > 0 { 1_000_000_000 * threads / o.rate } else { 0 },
@@ -771,11 +784,34 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         let file = written(Run { command: o.command.clone(), bases: move bases, keys: keys, at: at }, o.format, mut all.hits, list)
         try { std.sys.Fs.write(o.output, file.into_vec())? } catch { std.sys.IoError { .. } => fail Usage { why: "cannot write ${o.output}" } }
     }
-    if !o.silent || sum.failed > 0 {
-        let rate = sum.replies * 1_000_000 / (ns / 1000 + 1)
-        std.sys.Stdio.eprintln("${sum.replies} replies in ${ns / 1_000_000} ms ($rate/s), ${sum.hits} hits, ${sum.failed} words failed")
+    if !o.silent || sum.failed > 0 || (o.json && !finished) {
+        let tips = if o.silent { [] } else {
+            Outcome {
+                stats: sum,
+                sizes: move all.sizes,
+                ns: ns,
+                conns: o.conns,
+                timeout: o.timeout,
+                plain_pace: o.depth == 1 && !o.h2 && o.rate == 0,
+                can_filter: o.matching.sizes.is_empty() && !o.dropping.every,
+                calibrated: o.calibrate,
+                hidden: o.dropping.sizes.clone(),
+            }.tips()
+        }
+        if o.json {
+            let line = std.bytes.Bytes.new()
+            put_summary(sum, ns, if finished { "" } else { board.halt.name() }, tips, mut line)
+            std.sys.Stdio.write_err_bytes(line) ?? ()
+        } else {
+            let rate = sum.replies * 1_000_000 / (ns / 1000 + 1)
+            std.sys.Stdio.eprintln("${sum.replies} replies in ${ns / 1_000_000} ms ($rate/s), ${sum.hits} hits, ${sum.failed} words failed")
+            if o.auto && !o.silent { std.sys.Stdio.eprintln("-p auto: went up to ${sum.depth} requests in flight per connection") }
+            for t in tips { std.sys.Stdio.eprintln("tip: ${t.text}") }
+        }
     }
     if all.broke { fail Usage { why: "a worker stopped early, so the results are incomplete" } }
+    // The JSON totals say why it stopped.
+    if o.json && !finished { return if board.halt == .No { 130 } else { 1 } }
     match board.halt {
         .Forbidden => {
             std.sys.Stdio.eprintln("leech: stopped by -sf: more than 95% of recent replies were 403 Forbidden")

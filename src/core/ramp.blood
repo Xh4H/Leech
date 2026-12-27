@@ -1,0 +1,85 @@
+namespace leech
+
+/// The most requests in flight per connection that `-p auto` goes up to.
+pub const AUTO_DEPTH: u64 = 16
+/// A measurement takes at least this long, since a shorter one is mostly noise.
+priv const LEAST_NS: u64 = 5_000_000
+priv const MAX_WAIT: u64 = 1024
+
+/// How many requests one worker keeps in flight per connection. With `-p auto` it doubles for as
+/// long as that makes replies come in faster, and halves when the target has trouble with it.
+pub struct Ramp {
+    depth: u64
+    least: u64
+    most: u64
+    /// Replies a second before the last raise while that one is on trial, else 0.
+    before: u64 = 0
+    /// Measurements to sit out until the next raise, and how many it will be after a setback.
+    rest: u64 = 0
+    wait: u64 = 4
+    /// Replies to requests from before the last change are still coming in.
+    settling: bool = true
+    /// Where the current measurement began.
+    replies: u64 = 0
+    strained: u64 = 0
+    since: u64 = 0
+}
+
+pub fn Ramp.new(least: u64, most: u64) -> Ramp { Ramp { depth: least, least: least, most: most } }
+
+/// Takes the totals so far. `strained` counts the replies that say the target has had too much.
+pub fn Ramp.watch(mut r: Ramp, now: u64, replies: u64, strained: u64, conns: u64) {
+    if r.least == r.most { return }
+    let round = conns * r.depth
+    let got = replies - r.replies
+    if r.settling {
+        if got >= round { r.measure(now, replies, strained) }
+        return
+    }
+    if got >= 20 && (strained - r.strained) * 20 > got {
+        r.back_off(replies)
+        return
+    }
+    if got < 2 * round || now < r.since + LEAST_NS { return }
+    let speed = got * 1_000_000_000 / (now - r.since)
+    if r.before > 0 && speed * 4 < r.before * 5 {
+        r.back_off(replies)
+        return
+    }
+    r.before = 0
+    if r.rest > 0 {
+        r.rest -= 1
+    } else if r.depth < r.most {
+        r.before = speed
+        r.depth = std.num.min(r.depth * 2, r.most)
+        r.settling = true
+        r.replies = replies
+        return
+    }
+    r.measure(now, replies, strained)
+}
+
+priv fn Ramp.measure(mut r: Ramp, now: u64, replies: u64, strained: u64) {
+    r.settling = false
+    r.since = now
+    r.replies = replies
+    r.strained = strained
+}
+
+/// Halves the depth and waits longer than last time before the next raise.
+pub fn Ramp.back_off(mut r: Ramp, replies: u64) {
+    // Connections that break together are one setback.
+    if r.least == r.most || (r.settling && r.before == 0) { return }
+    r.depth = std.num.max(r.depth / 2, r.least)
+    r.before = 0
+    r.rest = r.wait
+    r.wait = std.num.min(r.wait * 2, MAX_WAIT)
+    r.settling = true
+    r.replies = replies
+}
+
+/// Hears of a connection that ended with `unanswered` words after `served` replies. `blame` says
+/// that it broke. Some servers drop what was sent ahead, and those words have to go out again.
+pub fn Ramp.lost(mut r: Ramp, unanswered: u64, served: u64, blame: bool, replies: u64) {
+    if (blame && unanswered > 1) || (!blame && unanswered > 0 && served < 8 * r.depth) { r.back_off(replies) }
+}

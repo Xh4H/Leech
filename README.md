@@ -26,6 +26,35 @@ bin/leech -u http://host/login -d 'user=admin&pass=FUZZ' -w pass.txt -fc 401
 
 Run `bin/leech -h` for every flag.
 
+## For scripts and LLM agents
+
+`-json` prints every match as one JSON object per line on stdout, as soon as it is found. The fields are those of `-o`, with ffuf's names. Unlike ffuf's `-json`, the words under `input` are plain text and not base64. `-json` wins over `-s`, `-v` and `-c`.
+
+```sh
+bin/leech -json -u http://host/FUZZ -w words.txt 2>totals.txt
+```
+
+The last line on stderr is then a JSON object with the totals:
+
+```json
+{"replies":6000,"hits":600,"failed":0,"ms":6703,"pipeline":1,"stopped":"","tips":[{"code":"waiting","text":"a reply took 22 ms on average, ...","try":"-p auto"}]}
+```
+
+`stopped` is empty after a whole scan, and otherwise `interrupted` or the flag that ended it, such as `-sf`. `pipeline` is the most requests that were in flight on one connection. With `-s` this line is left out unless words failed or the scan stopped early. Exit codes: 0 done, 1 leech stopped itself, 2 it could not run or finish (with the reason in plain text), 130 interrupted.
+
+Without `-json` the tips are lines on stderr that start with `tip: `. There are three at most, none after a scan that went well, and `-s` turns them off:
+
+| Code | When | Suggests |
+|---|---|---|
+| `words_failed` | some words got no usable reply | lower `-t`, higher `-timeout` |
+| `rate_limited` | at least 1% of replies were 429 | `-rate`, at 80% of the pace that got through |
+| `blocked` | more than 95% of replies were 403 | `-sf` |
+| `mostly_same_size` | at least 80% of 50 or more matches have one size | `-fs` |
+| `mostly_matches` | at least 90% of replies matched | `-ac` |
+| `waiting` | replies took 5 ms or more, one at a time | `-p auto` |
+
+Tips are made of numbers and leech's own words, never of text from the target, which could be written to mislead an agent. The matches do hold such text: `url`, `redirectlocation` and `content-type` are the target's or the wordlist's, so treat them as data.
+
 ## Several wordlists
 
 Give each list a keyword and use the keywords anywhere in the request:
@@ -92,6 +121,8 @@ leech does not read `HTTP_PROXY`, and it cannot use a proxy that itself needs ht
 
 `-p N` keeps up to N requests in flight on each connection. On a distant target this is the setting that matters, because each connection otherwise waits a full round trip per word. It is off by default: some servers and proxies handle pipelining badly, and it hits the target much harder. If a server closes the connection early, leech sends the unanswered words again.
 
+`-p auto` finds the number by itself. It starts at 1 and doubles, up to 16, for as long as each step brings in replies at least a quarter faster. It halves when connections break, when a server keeps dropping what was sent ahead, or when more than 5% of replies are 429 or 503, and then waits longer before each new try. With `-http2` it starts at `-t` requests at a time and goes up to 16 times that. With `-rate` it stays where it starts. ffuf, gobuster and feroxbuster have nothing like it: feroxbuster's `--auto-tune` only slows down.
+
 ## HTTP/2
 
 `-http2` uses HTTP/2 if an https server offers it, and HTTP/1.1 otherwise. As many requests are under way at a time as before, `-t` times `-p`, but up to 32 of them share a connection. That needs few connections and is faster on a near or fast target. On a distant or lossy line, few connections can be slower than many, because one lost packet holds up everything that shares its connection. Raise `-p` there.
@@ -116,7 +147,7 @@ The application shares the `leech` namespace. Run Blood commands from the reposi
 | Path | Contents |
 |---|---|
 | [src/main.blood](src/main.blood) | CLI entry point, options and job setup |
-| [src/core/](src/core/) | Worker engine, wordlists, filters and result output |
+| [src/core/](src/core/) | Worker engine, wordlists, filters, result output, `-p auto` and tips |
 | [src/http/](src/http/) | Request templates, response parsing, redirects and decompression |
 | [src/http/h2/](src/http/h2/) | HTTP/2 framing and HPACK |
 | [src/transport/](src/transport/) | Proxy connections and TLS 1.2 |
@@ -140,39 +171,48 @@ Apple M4 Pro, macOS, 40 connections, median of 5 interleaved rounds against `ben
 
 | 300,000 words on loopback | Time | CPU time | Peak memory |
 |---|---|---|---|
-| leech | 1.55 s | 1.5 s | 7.4 MB |
-| leech -p 16 | 0.17 s | 0.15 s | 7.6 MB |
-| ffuf 2 | 2.27 s | 17.4 s | 59 MB |
-| feroxbuster | 2.30 s | 18.2 s | 66 MB |
+| leech | 1.59 s | 1.5 s | 8.6 MB |
+| leech -p 16 | 0.14 s | 0.13 s | 8.8 MB |
+| leech -p auto | 0.14 s | 0.14 s | 8.9 MB |
+| ffuf 2 | 2.27 s | 17.3 s | 63 MB |
+| feroxbuster | 2.29 s | 17.0 s | 66 MB |
+| gobuster | 4.01 s | 26.1 s | 22 MB |
 
 | 100,000 words, nginx over TLS 1.3 on loopback | Time | CPU time | Peak memory |
 |---|---|---|---|
-| leech | 0.64 s | 0.62 s | 6.0 MB |
-| leech -p 16 | 0.26 s | 0.23 s | 6.5 MB |
-| ffuf 2 | 0.88 s | 6.0 s | 42 MB |
+| leech | 0.63 s | 0.63 s | 7.5 MB |
+| leech -p 16 | 0.24 s | 0.23 s | 8.2 MB |
+| leech -p auto | 0.30 s | 0.29 s | 7.6 MB |
+| ffuf 2 | 1.02 s | 6.0 s | 40 MB |
 
 | 100,000 words, nginx in another Linux container, TLS 1.3 | Time | CPU time | Peak memory |
 |---|---|---|---|
-| leech | 0.60 s | 0.60 s | 6.8 MB |
-| leech -http2 | 0.36 s | 0.35 s | 7.0 MB |
-| ffuf 2 | 0.89 s | 5.9 s | 39 MB |
-| ffuf 2 -http2 | 2.38 s | 7.8 s | |
+| leech | 0.60 s | 0.60 s | 7.7 MB |
+| leech -p 16 | 0.14 s | 0.14 s | 8.3 MB |
+| leech -p auto | 0.15 s | 0.14 s | 8.3 MB |
+| leech -http2 | 0.41 s | 0.39 s | 7.7 MB |
+| leech -http2 -p auto | 0.37 s | 0.37 s | 9.5 MB |
+| ffuf 2 | 1.14 s | 5.8 s | 31 MB |
+| ffuf 2 -http2 | 2.14 s | 7.6 s | 31 MB |
 
 | 4,000 words, the same with a 40 ms round trip and 1% packet loss | Time |
 |---|---|
-| leech | 4.84 s |
-| leech -http2 | 5.84 s |
-| leech -http2 -p 4 | 1.64 s |
-| leech -p 16 | 0.79 s |
-| ffuf 2 | 4.73 s |
-| ffuf 2 -http2 | 6.98 s |
+| leech | 4.79 s |
+| leech -p 16 | 0.76 s |
+| leech -p auto | 1.29 s |
+| leech -http2 | 5.41 s |
+| leech -http2 -p 4 | 1.56 s |
+| leech -http2 -p auto | 1.35 s |
+| ffuf 2 | 4.63 s |
+| ffuf 2 -http2 | 6.94 s |
 
-The two container tables are medians of 3 rounds.
+In the nginx tests leech ran with `-k`, since ffuf does not check certificates either. The 1% loss is 0.5% each way.
 
 | 4,000 words, 20 ms simulated round trip | Time |
 |---|---|
-| leech | 2.44 s |
-| leech -p 16 | 0.19 s |
+| leech | 2.51 s |
+| leech -p 16 | 0.18 s |
+| leech -p auto | 0.46 s |
 | ffuf 2 | 2.51 s |
 
 Without `-p`, the round trip sets the pace, so leech and ffuf tie on a distant target. Run it yourself with `python3 bench/run.py`.

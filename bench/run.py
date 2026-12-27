@@ -12,6 +12,7 @@ CONNS = "40"
 TOOLS = {
     "leech": lambda u, w: [f"{ROOT}/bin/leech", "-s", "-t", CONNS, "-u", u + "/FUZZ", "-w", w],
     "leech -p 16": lambda u, w: [f"{ROOT}/bin/leech", "-s", "-t", CONNS, "-p", "16", "-u", u + "/FUZZ", "-w", w],
+    "leech -p auto": lambda u, w: [f"{ROOT}/bin/leech", "-s", "-t", CONNS, "-p", "auto", "-u", u + "/FUZZ", "-w", w],
     "ffuf": lambda u, w: ["ffuf", "-s", "-t", CONNS, "-u", u + "/FUZZ", "-w", w],
     "gobuster": lambda u, w: ["gobuster", "dir", "-q", "--no-progress", "-t", CONNS, "-u", u, "-w", w],
     "feroxbuster": lambda u, w: ["feroxbuster", "-q", "-n", "-D", "--dont-extract-links", "--no-state", "-C", "404", "-t", CONNS, "-u", u, "-w", w],
@@ -72,5 +73,5 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(["cc", "-O2", "-o", f"{tmp}/server", f"{ROOT}/bench/server.c"], check=True)
         scenario("Loopback, no delay", 8111, ["8"], 100_000, have, rounds, tmp)
-        far = [n for n in have if n in ("leech", "leech -p 16", "ffuf")]
+        far = [n for n in have if n in ("leech", "leech -p 16", "leech -p auto", "ffuf")]
         scenario("20 ms simulated round trip", 8112, ["4", "20"], 4_000, far, rounds, tmp)

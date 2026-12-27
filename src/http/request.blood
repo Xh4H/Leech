@@ -28,6 +28,8 @@ pub struct Template {
     in_body: Vec<u64>
     /// As the user wrote it, to show which URL a hit has.
     url: str
+    /// `Spec.host`, for JSON.
+    shown_host: str
     /// What it was compiled from, for the requests that follow a redirect.
     method: str
     target: str
@@ -154,6 +156,7 @@ pub fn Spec.compile(s: Spec, keys: Vec<str>, via: Option<str>) -> Template fails
         secure: secure,
         in_body: move in_body,
         url: url.clone(),
+        shown_host: s.host(),
         method: method.clone(),
         target: if end < raw.len() && raw[end] == '/' { rest[end..stop].clone() } else { "/${rest[end..stop]}" },
         headers: headers.clone(),

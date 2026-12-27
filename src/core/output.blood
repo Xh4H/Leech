@@ -95,6 +95,32 @@ priv fn put_number(mut out: std.bytes.Bytes, name: str, value: u64) {
     out.push_u64(value)
 }
 
+/// Writes a hit as a JSON object with ffuf's field names. `v` holds the values of its word.
+pub fn put_record(h: Hit, url_text: str, host_text: str, reading: Reading, v: Values, list: [u8], mut out: std.bytes.Bytes) {
+    let url = std.bytes.Bytes.new()
+    let host = std.bytes.Bytes.new()
+    put_values(url_text, v, .Raw, mut url)
+    put_values(host_text, v, .Raw, mut host)
+    out.push_str("{\"input\":{")
+    for n in 0..v.keys.len() {
+        if n > 0 { out.push_byte(',') }
+        put_field(mut out, "", v.keys[n])
+        put_field(mut out, ":", v.get(n))
+    }
+    put_number(mut out, "},\"position\":", reading.position(h.word, list))
+    put_number(mut out, ",\"status\":", h.reply.status)
+    put_number(mut out, ",\"length\":", h.reply.size)
+    put_number(mut out, ",\"words\":", h.reply.words)
+    put_number(mut out, ",\"lines\":", h.reply.lines)
+    put_field(mut out, ",\"content-type\":", h.content_type)
+    put_field(mut out, ",\"redirectlocation\":", h.location)
+    put_number(mut out, ",\"scraper\":{},\"duration\":", h.ns)
+    put_field(mut out, ",\"resultfile\":", h.file)
+    put_field(mut out, ",\"url\":", url)
+    put_field(mut out, ",\"host\":", host)
+    out.push_byte('}')
+}
+
 /// The output file: every hit in wordlist order, laid out as ffuf does.
 pub fn written(run: Run, format: Format, mut hits: Vec<Hit>, list: [u8]) -> std.bytes.Bytes {
     hits.sort_by_key({ h => (h.base, h.word.row, h.word.at, h.word.ext) })
@@ -111,17 +137,16 @@ pub fn written(run: Run, format: Format, mut hits: Vec<Hit>, list: [u8]) -> std.
         out.push_str(",\"results\":[")
     }
     let url = std.bytes.Bytes.new()
-    let host = std.bytes.Bytes.new()
     let v = Values.new(run.bases[0].reading)
     for k in 0..hits.len() {
         let h = hits[k]
         let base = run.bases[h.base]
         if k > 0 && h.base != hits[k - 1].base || k == 0 { v = Values.new(base.reading) }
         h.word.spell(list, base.reading, mut v)
-        let position = base.reading.position(h.word, list)
-        url.clear()
-        put_values(base.spec.url, v, .Raw, mut url)
         if format == .Csv {
+            let position = base.reading.position(h.word, list)
+            url.clear()
+            put_values(base.spec.url, v, .Raw, mut url)
             for key in run.keys {
                 for n in 0..v.keys.len() { if v.keys[n] == key { put_csv(v.get(n), mut out) } }
                 out.push_byte(',')
@@ -136,26 +161,8 @@ pub fn written(run: Run, format: Format, mut hits: Vec<Hit>, list: [u8]) -> std.
             put_duration(h.ns, mut out)
             out.push_str(",${h.file},\n")
         } else {
-            host.clear()
-            put_values(base.spec.host(), v, .Raw, mut host)
-            out.push_str(if k == 0 { "{\"input\":{" } else { ",{\"input\":{" })
-            for n in 0..v.keys.len() {
-                if n > 0 { out.push_byte(',') }
-                put_field(mut out, "", v.keys[n])
-                put_field(mut out, ":", v.get(n))
-            }
-            put_number(mut out, "},\"position\":", position)
-            put_number(mut out, ",\"status\":", h.reply.status)
-            put_number(mut out, ",\"length\":", h.reply.size)
-            put_number(mut out, ",\"words\":", h.reply.words)
-            put_number(mut out, ",\"lines\":", h.reply.lines)
-            put_field(mut out, ",\"content-type\":", h.content_type)
-            put_field(mut out, ",\"redirectlocation\":", h.location)
-            put_number(mut out, ",\"scraper\":{},\"duration\":", h.ns)
-            put_field(mut out, ",\"resultfile\":", h.file)
-            put_field(mut out, ",\"url\":", url)
-            put_field(mut out, ",\"host\":", host)
-            out.push_byte('}')
+            if k > 0 { out.push_byte(',') }
+            put_record(h, base.spec.url, base.spec.host(), base.reading, v, list, mut out)
         }
     }
     if format == .Json {
@@ -202,6 +209,17 @@ pub enum Halt {
     Time
     /// Only this wordlist pass is over its time.
     JobTime
+}
+
+/// The flag that stopped a scan which did not finish, for programs.
+pub fn Halt.name(h: Halt) -> str {
+    match h {
+        .No | .JobTime => "interrupted",
+        .Forbidden => "-sf",
+        .Failing => "-se",
+        .Busy => "-sa",
+        .Time => "-maxtime",
+    }
 }
 
 /// Below this many replies their statuses say nothing yet, as in ffuf.

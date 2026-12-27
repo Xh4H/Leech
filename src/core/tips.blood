@@ -1,0 +1,104 @@
+namespace leech
+
+/// Advice on what to run next. It is made of numbers and leech's own words only: text from the
+/// target could be written to mislead whoever reads it, such as an LLM agent.
+pub struct Tip {
+    /// A fixed name for programs.
+    code: str
+    text: str
+    /// The flags it recommends.
+    flags: str
+}
+
+/// What the tips go by.
+pub struct Outcome {
+    stats: Stats
+    /// How many hits had which size.
+    sizes: std.Map<u64, u64>
+    ns: u64
+    conns: u64
+    timeout: u64
+    /// One request at a time per connection and no rate limit.
+    plain_pace: bool
+    /// Another -fs would hide more replies, and the user did not ask for sizes.
+    can_filter: bool
+    calibrated: bool
+    /// What -fs already hides.
+    hidden: Vec<Range>
+}
+
+const MOST_TIPS: u64 = 3
+/// Fewer replies than this say little.
+priv const FEW: u64 = 50
+/// How many different sizes are counted, since the target chooses them.
+const MOST_SIZES: u64 = 1024
+
+pub fn tally(mut sizes: std.Map<u64, u64>, size: u64, n: u64) {
+    let had = sizes.lookup(size) ?? 0
+    if had > 0 || sizes.len() < MOST_SIZES { sizes.insert(size, had + n) }
+}
+
+/// The most useful tips first. A scan that went well gets none.
+pub fn Outcome.tips(o: Outcome) -> Vec<Tip> {
+    let out: Vec<Tip> = []
+    let s = o.stats
+    let blocked = s.replies > FEW && s.forbidden * 100 > s.replies * 95
+    let limited = s.busy >= 5 && s.busy * 100 >= s.replies
+    if s.failed > 0 {
+        let flags = "-t ${std.num.max(o.conns / 2, 1)} -timeout ${std.num.min(o.timeout * 2, 3600)}"
+        out.push(Tip { code: "words_failed", text: "${s.failed} words got no usable reply, so they were not checked. Try $flags", flags: flags })
+    }
+    if limited {
+        // What got through, with some room to spare.
+        let flags = "-rate ${std.num.max((s.replies - s.busy) * 800_000 / (o.ns / 1000 + 1), 1)}"
+        out.push(Tip { code: "rate_limited", text: "${s.busy} of ${s.replies} replies were 429 Too Many Requests, so those words were not checked. Try $flags", flags: flags })
+    }
+    if blocked {
+        out.push(Tip { code: "blocked", text: "${s.forbidden} of ${s.replies} replies were 403 Forbidden, so the target may be blocking this scan. Try -sf to stop when that happens", flags: "-sf" })
+    }
+    if !blocked && !limited && o.can_filter && s.hits >= FEW {
+        let (size, count): (u64, u64) = (0, 0)
+        for one in o.sizes.keys_view() {
+            let n = o.sizes.lookup(one) ?? 0
+            if n > count {
+                size = one
+                count = n
+            }
+        }
+        if count * 100 >= s.hits * 80 {
+            let flags = std.bytes.Bytes.new()
+            flags.push_str("-fs ")
+            for r in o.hidden { flags.push_str(if r.low == r.high { "${r.low}," } else { "${r.low}-${r.high}," }) }
+            flags.push_u64(size)
+            let flags = flags.into_str_lossy()
+            // Random words only show what a miss looks like where most words get that page.
+            let or: str = if o.calibrated || s.hits * 2 < s.replies { "" } else { " or -ac" }
+            out.push(Tip { code: "mostly_same_size", text: "$count of ${s.hits} matches have size $size, so they may all be the same page. Look at one, then try $flags$or", flags: flags })
+        } else if s.hits * 100 >= s.replies * 90 && !o.calibrated {
+            out.push(Tip { code: "mostly_matches", text: "${s.hits} of ${s.replies} replies matched, so a match says little. Try -ac", flags: "-ac" })
+        }
+    }
+    let ms = s.waited / std.num.max(s.replies, 1) / 1_000_000
+    if o.plain_pace && !blocked && !limited && s.failed == 0 && ms >= 5 && o.ns >= 2_000_000_000 {
+        out.push(Tip { code: "waiting", text: "a reply took $ms ms on average, and each connection waits for one before it asks again. If the target may get more load, try -p auto", flags: "-p auto" })
+    }
+    out.truncate(MOST_TIPS)
+    out
+}
+
+/// The end of a run in one JSON object.
+pub fn put_summary(s: Stats, ns: u64, stopped: str, tips: Vec<Tip>, mut out: std.bytes.Bytes) {
+    out.push_str("{\"replies\":${s.replies},\"hits\":${s.hits},\"failed\":${s.failed},\"ms\":${ns / 1_000_000},\"pipeline\":${s.depth},\"stopped\":")
+    std.json.push_str(mut out, stopped)
+    out.push_str(",\"tips\":[")
+    for k in 0..tips.len() {
+        out.push_str(if k == 0 { "{\"code\":" } else { ",{\"code\":" })
+        std.json.push_str(mut out, tips[k].code)
+        out.push_str(",\"text\":")
+        std.json.push_str(mut out, tips[k].text)
+        out.push_str(",\"try\":")
+        std.json.push_str(mut out, tips[k].flags)
+        out.push_byte('}')
+    }
+    out.push_str("]}\n")
+}
