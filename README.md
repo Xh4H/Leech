@@ -120,7 +120,7 @@ The application shares the `leech` namespace. Run Blood commands from the reposi
 | [src/http/](src/http/) | Request templates, response parsing, redirects and decompression |
 | [src/http/h2/](src/http/h2/) | HTTP/2 framing and HPACK |
 | [src/transport/](src/transport/) | Proxy connections and TLS 1.2 |
-| [tests/unit/](tests/unit/) | Blood unit tests |
+| [src/leech_tests.blood](src/leech_tests.blood) | Blood unit tests |
 | [tests/e2e.py](tests/e2e.py) | End-to-end tests with local servers |
 | [bench/](bench/) | Benchmark driver and macOS server |
 | [vendor/](vendor/) | Vendored TLS package, patch and update script |
