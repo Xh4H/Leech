@@ -43,15 +43,15 @@ pub fn Outcome.tips(o: Outcome) -> Vec<Tip> {
     let out: Vec<Tip> = []
     let s = o.stats
     let blocked = s.replies > FEW && s.forbidden * 100 > s.replies * 95
-    let limited = s.busy >= 5 && s.busy * 100 >= s.replies
+    let limited = s.busy >= 5 && s.busy * 100 >= s.heard()
     if s.failed > 0 {
         let flags = "-t ${std.num.max(o.conns / 2, 1)} -timeout ${std.num.min(o.timeout * 2, 3600)}"
         out.push(Tip { code: "words_failed", text: "${s.failed} words got no usable reply, so they were not checked. Try $flags", flags: flags })
     }
     if limited {
         // What got through, with some room to spare.
-        let flags = "-rate ${std.num.max((s.replies - s.busy) * 800_000 / (o.ns / 1000 + 1), 1)}"
-        out.push(Tip { code: "rate_limited", text: "${s.busy} of ${s.replies} replies were 429 Too Many Requests, so those words were not checked. Try $flags", flags: flags })
+        let flags = "-rate ${std.num.max((s.heard() - s.busy) * 800_000 / (o.ns / 1000 + 1), 1)}"
+        out.push(Tip { code: "rate_limited", text: "${s.busy} of ${s.heard()} replies were 429 Too Many Requests${if s.put_back > 0 { "" } else { ", so those words were not checked" }}. Try $flags", flags: flags })
     }
     if blocked {
         out.push(Tip { code: "blocked", text: "${s.forbidden} of ${s.replies} replies were 403 Forbidden, so the target may be blocking this scan. Try -sf to stop when that happens", flags: "-sf" })
@@ -86,9 +86,18 @@ pub fn Outcome.tips(o: Outcome) -> Vec<Tip> {
     out
 }
 
+/// Why leech could not run or finish, as a JSON object.
+pub fn put_error(code: str, why: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"schema\":$SCHEMA,\"error\":{\"code\":")
+    std.json.push_str(mut out, code)
+    out.push_str(",\"text\":")
+    std.json.push_str(mut out, why)
+    out.push_str("}}\n")
+}
+
 /// The end of a run in one JSON object.
-pub fn put_summary(s: Stats, ns: u64, stopped: str, tips: Vec<Tip>, mut out: std.bytes.Bytes) {
-    out.push_str("{\"replies\":${s.replies},\"hits\":${s.hits},\"failed\":${s.failed},\"ms\":${ns / 1_000_000},\"pipeline\":${s.depth},\"stopped\":")
+pub fn put_summary(s: Stats, ns: u64, paused: u64, stopped: str, tips: Vec<Tip>, mut out: std.bytes.Bytes) {
+    out.push_str("{\"schema\":$SCHEMA,\"replies\":${s.replies},\"hits\":${s.hits},\"failed\":${s.failed},\"ms\":${ns / 1_000_000},\"pipeline\":${s.depth},\"sent_again\":${s.put_back},\"paused_ms\":${paused / 1_000_000},\"bytes\":${s.bytes},\"out_of_scope\":${s.outside},\"stopped\":")
     std.json.push_str(mut out, stopped)
     out.push_str(",\"tips\":[")
     for k in 0..tips.len() {

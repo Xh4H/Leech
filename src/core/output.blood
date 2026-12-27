@@ -196,6 +196,10 @@ pub struct Board {
     until: u64 = 0
     job_until: u64 = 0
     failing: u64 = 0
+    /// The user knows that the target makes leech pause.
+    told_pause: bool = false
+    /// The pause in seconds that was too long to wait for, if `halt` is `Throttled`.
+    asked: u64 = 0
     halt: Halt = .No
 }
 
@@ -206,18 +210,26 @@ pub enum Halt {
     Forbidden
     Failing
     Busy
+    /// The target refuses more requests, and pauses do not help.
+    Throttled
+    /// A budget is spent: -maxreq or -maxdata.
+    Requests
+    Data
     Time
     /// Only this wordlist pass is over its time.
     JobTime
 }
 
-/// The flag that stopped a scan which did not finish, for programs.
+/// What stopped a scan that did not finish, for programs. A flag wherever one did.
 pub fn Halt.name(h: Halt) -> str {
     match h {
         .No | .JobTime => "interrupted",
         .Forbidden => "-sf",
         .Failing => "-se",
         .Busy => "-sa",
+        .Throttled => "throttled",
+        .Requests => "-maxreq",
+        .Data => "-maxdata",
         .Time => "-maxtime",
     }
 }

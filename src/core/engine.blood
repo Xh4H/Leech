@@ -50,6 +50,26 @@ pub struct Job {
     /// Set once, when the user wants to stop or the board decides to.
     stop: std.sync.Atomic<bool>
     cursor: std.sync.Atomic<u64>
+    scope: Scope
+    /// Send words again that the target refused for coming too fast.
+    patient: bool = true
+    /// No request goes out before this time, and how many such pauses in a row did not help.
+    hold: std.sync.Atomic<u64>
+    strikes: std.sync.Atomic<u64>
+    /// The most requests to send and bytes to move, or 0, and how many it has been so far.
+    max_requests: u64
+    max_data: u64
+    requests: std.sync.Atomic<u64>
+    data: std.sync.Atomic<u64>
+    /// A word was turned away for `max_requests`. What is under way still gets its replies.
+    spent: std.sync.Atomic<bool>
+    /// All pauses together.
+    paused: std.sync.Atomic<u64>
+}
+
+/// Which budget has run out.
+pub fn Job.over(job: Job) -> Option<Halt> {
+    if job.max_data > 0 && job.data.load(.Relaxed) >= job.max_data { .Some(.Data) } else if job.spent.load(.Relaxed) { .Some(.Requests) } else { .None }
 }
 
 @derive(Copy, Eq)
@@ -72,11 +92,20 @@ pub struct Stats {
     busy: u64 = 0
     /// Replies with status 429 or 503.
     strained: u64 = 0
+    /// Replies that did not count, because their words go out again after a pause.
+    put_back: u64 = 0
+    /// Redirects not followed because of -scope.
+    outside: u64 = 0
+    /// Sent and received, as it went over the wire.
+    bytes: u64 = 0
     /// How long all replies took, together.
     waited: u64 = 0
     /// The most requests in flight per connection that a worker went for.
     depth: u64 = 0
 }
+
+/// Every reply that came in, whether its word is done with or not.
+pub fn Stats.heard(s: Stats) -> u64 { s.replies + s.put_back }
 
 pub struct Report {
     stats: Stats
@@ -100,6 +129,9 @@ pub fn Report.add(mut all: Report, move r: Report) {
     all.stats.forbidden += stats.forbidden
     all.stats.busy += stats.busy
     all.stats.strained += stats.strained
+    all.stats.put_back += stats.put_back
+    all.stats.outside += stats.outside
+    all.stats.bytes += stats.bytes
     all.stats.waited += stats.waited
     all.stats.depth = std.num.max(all.stats.depth, stats.depth)
     for size in sizes.keys_view() { tally(mut all.sizes, size, sizes.lookup(size) ?? 0) }
@@ -207,12 +239,21 @@ pub linear struct Worker {
     open: u64 = 0
     claim: Claim
     drained: bool = false
+    /// `Job.spent`, as this worker found out.
+    spent: bool = false
+    /// The part of `stats.bytes` that is in `Job.data`.
+    counted: u64 = 0
     retries: Vec<Word>
     poll: std.sys.Poller
     now: u64 = 0
     redial_at: u64 = 0
     /// When the rate limit allows the next request.
     next_at: u64 = 0
+    /// `Job.hold` as last read.
+    hold: u64 = 0
+    /// The target will not have us: it asked for a pause of `asked` seconds, or no pause helped.
+    quit: bool = false
+    asked: u64 = 0
     /// The values of the word at hand.
     name: Values
     hits: Vec<Hit>
@@ -264,14 +305,19 @@ priv fn recv_some(fd: i32, mut rx: std.bytes.Bytes) -> Io needs { std.os.Libc } 
     r
 }
 
-priv fn Worker.has_work(w: Worker) -> bool { !w.drained || w.retries.len() > 0 }
+priv fn Worker.has_work(w: Worker) -> bool { !w.spent && (!w.drained || w.retries.len() > 0) }
 
-priv fn Worker.may_send(w: Worker, job: Job) -> bool { job.gap_ns == 0 || w.now >= w.next_at }
+priv fn Worker.may_send(w: Worker, job: Job) -> bool { w.now >= w.hold && (job.gap_ns == 0 || w.now >= w.next_at) }
 
-/// The next word to send, or `.None` when none is left or the rate limit says to wait.
+/// The next word to send, or `.None` when none is left or it is not time yet.
 priv fn Worker.next_word(mut w: Worker, job: Job, list: [u8]) -> Option<Word> {
-    if !w.may_send(job) { return .None }
+    if w.spent || !w.may_send(job) { return .None }
     let word = w.pick(job, list)
+    if job.max_requests > 0 && word is .Some(_) && job.requests.fetch_add(1, .Relaxed) >= job.max_requests {
+        w.spent = true
+        job.spent.store(true, .Relaxed)
+        return .None
+    }
     if job.gap_ns > 0 && word is .Some(_) {
         w.next_at = std.num.max(w.next_at, w.now - BURST_NS) + job.gap_ns
     }
@@ -329,7 +375,7 @@ priv fn Worker.requeue(mut w: Worker, word: Word, blame: bool) {
 
 /// Closes slot `i` and hands its unanswered words back. Only the oldest one can be at fault.
 priv fn Worker.hang_up(mut w: Worker, i: u64, blame: bool) needs { std.sys.Net } {
-    w.ramp.lost(w.slots[i].queue.len(), w.slots[i].served, blame, w.stats.replies)
+    w.ramp.lost(w.slots[i].queue.len(), w.slots[i].served, blame, w.stats.heard())
     for q in 0..w.slots[i].queue.len() {
         let word = w.slots[i].queue[q]
         w.requeue(word, blame && q == 0)
@@ -526,7 +572,10 @@ priv fn Worker.flush(mut w: Worker, i: u64) -> bool needs { std.sys.Poll, std.os
     }
     while w.slots[i].sent < w.slots[i].tx.len() {
         match send_some(w.slots[i].fd, w.slots[i].tx, w.slots[i].sent) {
-            .Moved(n) => { w.slots[i].sent += n },
+            .Moved(n) => {
+                w.slots[i].sent += n
+                w.stats.bytes += n
+            },
             .Blocked => return w.slots[i].wants_write || w.watch(i, true, false),
             .Failed => return false,
         }
@@ -545,6 +594,10 @@ priv fn Worker.redirected(mut w: Worker, i: u64, word: Word, r: Response, job: J
     let .Some((place, absolute)) = here.resolve(location) else { return false }
     if !job.follow {
         if job.recursion == .Directories && !job.probing && place.is_dir_of(here) { w.dirs.push(word) }
+        return false
+    }
+    if !place.origin.same(job.origin) && job.scope.judge(place.origin.host) == .Outside {
+        w.stats.outside += 1
         return false
     }
     if r.status == 300 || (r.status > 303 && r.status < 307) || r.status > 308 { return false }
@@ -576,6 +629,39 @@ priv fn Worker.redirected(mut w: Worker, i: u64, word: Word, r: Response, job: J
     true
 }
 
+/// Looks at a 429 or 503 reply. Returns true when `word` goes out again after a pause, which all
+/// workers keep. Statuses asked for with -mc are results like any other.
+priv fn Worker.throttled(mut w: Worker, i: u64, word: Word, r: Response, job: Job) -> bool {
+    if !job.patient || job.filter.matching.codes[r.status] { return false }
+    let said = retry_after(w.slots[i].kept.view_range(0, r.head))
+    // Without that header a 503 is most likely just a broken page.
+    if r.status == 503 && said is .None { return false }
+    w.retries.push(Word { sent_at: 0, ..word })
+    w.stats.put_back += 1
+    let asked = said ?? 0
+    let hold = job.hold.load(.Relaxed)
+    let strikes = job.strikes.load(.Relaxed)
+    // Requests that were under way when the pause began say nothing about whether it helped.
+    let fresh = word.sent_at >= hold
+    if fresh {
+        strikes += 1
+        job.strikes.store(strikes, .Relaxed)
+    }
+    if asked > MAX_PAUSE || strikes > MAX_STRIKES {
+        w.quit = true
+        w.asked = if asked > MAX_PAUSE { asked } else { 0 }
+        return true
+    }
+    if !fresh && asked == 0 { return true }
+    let until = w.now + pause_ns(strikes, asked, w.now)
+    if until > hold {
+        let _ = job.paused.fetch_add(until - std.num.max(hold, w.now), .Relaxed)
+        job.hold.store(until, .Relaxed)
+        w.hold = until
+    }
+    true
+}
+
 /// Books the finished reply to word `q` on slot `i`. The caller takes the word off the queue.
 priv fn Worker.complete(mut w: Worker, i: u64, q: u64, job: Job, list: [u8]) {
     let word = w.slots[i].queue[q]
@@ -588,11 +674,18 @@ priv fn Worker.complete(mut w: Worker, i: u64, q: u64, job: Job, list: [u8]) {
         w.slots[i].kept.clear()
         return
     }
+    if r.status == 429 || r.status == 503 {
+        w.stats.strained += 1
+        if r.status == 429 { w.stats.busy += 1 }
+        if w.throttled(i, word, r, job) {
+            w.slots[i].kept.clear()
+            return
+        }
+    }
+    if w.hold > 0 && word.sent_at >= w.hold { job.strikes.store(0, .Relaxed) }
     if word.hop > 0 { w.spare.push(word.hop) }
     w.stats.replies += 1
     if r.status == 403 { w.stats.forbidden += 1 }
-    if r.status == 429 { w.stats.busy += 1 }
-    if r.status == 429 || r.status == 503 { w.stats.strained += 1 }
     w.stats.waited += w.now - word.sent_at
     if !job.filter.open[r.status] {
         w.slots[i].kept.clear()
@@ -735,9 +828,12 @@ priv fn Worker.receive(mut w: Worker, i: u64, job: Job, list: [u8], client: Opti
             w.on_end(i, false, job, list)
             return
         },
-        .Moved(n) => if n == 0 {
-            w.on_end(i, true, job, list)
-            return
+        .Moved(n) => {
+            w.stats.bytes += n
+            if n == 0 {
+                w.on_end(i, true, job, list)
+                return
+            }
         },
     }
     if asking {
@@ -910,7 +1006,7 @@ priv fn Worker.pace(mut w: Worker, job: Job, list: [u8]) needs { std.sys.Net, st
 /// How long to wait for events before there is something else to do.
 priv fn Worker.patience(w: Worker, job: Job) -> u64 {
     let most = if w.now < w.redial_at { REDIAL_NS } else { TICK_NS }
-    if w.has_work() && !w.may_send(job) { std.num.min(most, w.next_at - w.now) } else { most }
+    if w.has_work() && !w.may_send(job) { std.num.min(most, std.num.max(w.next_at, w.hold) - w.now) } else { most }
 }
 
 priv fn Worker.on_event(mut w: Worker, ev: std.sys.PollEvent, job: Job, list: [u8], client: Option<Caller>) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
@@ -994,6 +1090,7 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
         if job.stop_fd >= 0 { std.sys.Poll.register(mut w.poll, job.stop_fd, STOP, std.sys.Interest.of(.Readable))? }
         while (w.open > 0 || w.has_work()) && !job.stop.load(.Relaxed) {
             w.now = std.perf.now_ns()
+            w.hold = job.hold.load(.Relaxed)
             if job.gap_ns > 0 { w.pace(job, list) }
             if w.open < job.conns && w.has_work() && w.now >= w.redial_at && w.may_send(job) {
                 for i in 0..job.conns {
@@ -1010,9 +1107,17 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
                     continue
                 }
                 w.on_event(ev, job, list, client)
+                if job.max_data > 0 {
+                    let new = w.stats.bytes - w.counted
+                    w.counted = w.stats.bytes
+                    if job.data.fetch_add(new, .Relaxed) + new >= job.max_data {
+                        job.stop.store(true, .Relaxed)
+                        break
+                    }
+                }
             }
             // A rate limit sets the pace by itself.
-            if job.auto && job.gap_ns == 0 { w.ramp.watch(w.now, w.stats.replies, w.stats.strained, job.conns) }
+            if job.auto && job.gap_ns == 0 { w.ramp.watch(w.now, w.stats.heard(), w.stats.strained, job.conns) }
             w.stats.depth = std.num.max(w.stats.depth, w.ramp.depth)
             let tick = w.now >= sweep_at
             if tick {
@@ -1022,15 +1127,23 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
                     if w.now > w.slots[i].deadline { w.hang_up(i, true) } else if job.way.h2 { w.expire(i, job, list) }
                 }
             }
-            if tick || (job.wary && (w.stats.replies >= w.told.replies + 32 || w.failing != w.failing_told)) {
+            if tick || w.quit || (job.wary && (w.stats.heard() >= w.told.heard() + 32 || w.failing != w.failing_told)) {
                 gate.with { b => {
                     b.done += w.stats.replies + w.stats.failed - w.told.replies - w.told.failed
                     b.failed += w.stats.failed - w.told.failed
-                    b.recent += w.stats.replies - w.told.replies
+                    b.recent += w.stats.heard() - w.told.heard()
                     b.forbidden += w.stats.forbidden - w.told.forbidden
                     b.failing = if w.answered { w.failing } else { b.failing + w.failing - w.failing_told }
                     b.busy += w.stats.busy - w.told.busy
                     b.judge(w.now)
+                    if w.quit {
+                        b.halt = .Throttled
+                        b.asked = w.asked
+                    }
+                    if w.hold > w.now && !b.told_pause && !job.silent {
+                        b.told_pause = true
+                        std.sys.Stdio.eprintln("${if job.live { CLEAR_LINE } else { "" }}leech: the target says this is too fast, so it pauses and then sends those words again")
+                    }
                     if b.halt != .No { job.stop.store(true, .Relaxed) }
                     b.show(w.now)
                 } }
@@ -1058,7 +1171,7 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
 }
 
 priv fn Worker.finish(move w: Worker, broke: bool) -> Report {
-    let Worker { files: _, tunnels, stats, hits, dirs, away, unpacker: _, last_head: _, ramp: _, sizes, failing: _, failing_told: _, answered: _, hops: _, spare: _, told: _, next_at: _, name: _, slots: _, open: _, claim: _, drained: _, retries: _, poll: _, now: _, redial_at: _, out: _ } = w
+    let Worker { files: _, tunnels, stats, hits, dirs, away, unpacker: _, last_head: _, ramp: _, sizes, failing: _, failing_told: _, answered: _, hops: _, spare: _, told: _, next_at: _, name: _, slots: _, open: _, claim: _, drained: _, retries: _, poll: _, now: _, redial_at: _, out: _, hold: _, quit: _, asked: _, spent: _, counted: _ } = w
     Vec.drain_with(move tunnels) { move t => t.end() }
     Report { stats, sizes, hits, dirs, away, broke }
 }

@@ -1,68 +1,10 @@
 namespace leech
 
-const USAGE: str = """
-    leech: a fast, small web fuzzer
-
-      leech -u http://host/FUZZ -w words.txt [options]
-
-      -u URL        http or https target, with FUZZ where the word goes (path or query)
-      -w FILE[:KEY] wordlist, one word per line (- reads stdin), for KEY instead of FUZZ
-                    (repeatable, or separated by commas)
-      -mode MODE    how several lists combine (clusterbomb)
-                    clusterbomb: every combination, pitchfork: line by line together,
-                    sniper: one list, tried at each §marked§ position in turn
-      -request FILE read the request from a file, such as one saved from Burp
-      -request-proto P        http or https, for -request (https)
-      -H 'N: V'     add a header, may hold FUZZ (repeatable)
-      -b 'N=V; M=W' add cookies, may hold FUZZ (repeatable)
-      -X METHOD     request method (GET, or POST with -d)
-      -d DATA       request body, may hold FUZZ
-      -r            follow redirects, up to 10 per word
-      -recursion    scan the directories that turn up too; -u must end in FUZZ
-      -recursion-depth N      how deep to go (0, no limit)
-      -recursion-strategy S   default: words that redirect to themselves plus /
-                              greedy: every match
-      -e .php,.bak  also try each word with these extensions
-      -ic           ignore comments in the wordlist
-      -rate N       requests per second at most (no limit)
-      -ac           learn what a miss looks like from random words, and filter it out
-      -t N          connections (40)
-      -x URL        proxy: http://host:port or socks5://host:port, with user:password@ if needed
-      -replay-proxy URL       send the matches once more, through this proxy
-      -p N          requests in flight per connection, HTTP pipelining (1)
-                    auto: raise it up to 16 while that is faster and the target keeps up
-      -threads N    worker threads (1)
-      -k            accept any https certificate
-      -cacert FILE  trust the PEM certificates in FILE instead of the system's
-      -timeout N    seconds to wait for a reply (10)
-      -sf           stop when more than 95% of recent replies are 403 Forbidden
-      -se           stop when the target no longer answers
-      -sa           both of these, and stop when more than 20% are 429 Too Many Requests
-      -maxtime N    stop after N seconds
-      -maxtime-job N  spend at most N seconds on each directory or sniper position
-      -http2        use HTTP/2 if an https server offers it
-      -mc CODES     match status codes, such as 200,300-399 or all
-                    (200-299,301,302,307,401,403,405,500)
-      -ms, -mw, -ml N,N-N   match by size, words or lines
-      -mr REGEX     match headers and body, may hold FUZZ
-                    (-mc is off if only others are given)
-      -mmode MODE   or: any one match is enough, and: all are needed (or)
-      -fc CODES     filter out status codes
-      -fs, -fw, -fl N,N-N   filter out by size, words or lines
-      -fr REGEX     filter out by headers and body, may hold FUZZ
-      -fmode MODE   or: any one filter drops it, and: all are needed (or)
-      -o FILE       also write the matches to FILE
-      -of FORMAT    json or csv (json)
-      -od DIR       save the request and reply of every match in DIR
-      -v            show the full URL, redirect target and file of every match
-      -c            colour the matches by status
-      -json         print matches as JSON lines, and the totals as JSON on stderr
-      -s            print only the words that matched, without totals and tips
-
-    """
-
+/// Why leech cannot run or finish.
 struct Usage {
     why: str
+    /// A fixed name for programs, one of those in `help_json`. This one is for a command line to correct.
+    code: str = "usage"
 }
 
 struct Options {
@@ -91,6 +33,8 @@ struct Options {
     max_job_seconds: u64 = 0
     h2: bool = false
     max_seconds: u64 = 0
+    max_requests: u64 = 0
+    max_data: u64 = 0
     replay: Option<Proxy>
     follow: bool = false
     recursion: Recursion = .Off
@@ -108,12 +52,20 @@ struct Options {
     colours: bool = false
     json: bool = false
     dir: str = ""
+    scope: Scope
+    dry: bool = false
 }
 
 priv fn number(flag: str, text: str, low: u64, high: u64) -> u64 fails { Usage } {
     let n = std.num.parse_u64(text) ?? (high + 1)
     if n < low || n > high { fail Usage { why: "$flag needs a number from $low to $high" } }
     n
+}
+
+/// Reads a number of bytes such as `500K`, in units of 1024.
+priv fn bytes_of(flag: str, text: str) -> u64 fails { Usage } {
+    let unit: u64 = if text.ends_with("K") { 1 << 10 } else if text.ends_with("M") { 1 << 20 } else if text.ends_with("G") { 1 << 30 } else { 1 }
+    unit * number(flag, if unit > 1 { text[0..text.len() - 1] } else { text }, 1, 1_000_000_000)?
 }
 
 /// Reads a choice between two words. True for the second.
@@ -159,6 +111,27 @@ priv fn proxy_of(flag: str, url: str) -> Proxy fails { Usage } {
     try { Proxy.parse(url)? } catch { BadRequest { why } => fail Usage { why: "$flag: $why" } }
 }
 
+/// The command line for the output file, without what logs in somewhere.
+priv fn told(args: Vec<str>) -> str {
+    let out: Vec<str> = ["leech"]
+    for i in 0..args.len() {
+        let a = args[i].clone()
+        let flag: str = if i == 0 { "" } else { args[i - 1].clone() }
+        if flag == "-b" {
+            a = "***"
+        } else if flag == "-H" {
+            let name = a[0..a.find(":") ?? a.len()].clone()
+            if ["auth", "cookie", "token", "key", "secret", "session", "password"].any({ w => name.lower().contains(w) }) { a = "$name: ***" }
+        } else if flag == "-x" || flag == "-replay-proxy" {
+            let raw: [u8] = a
+            let from = (a.find("://") ?? 0) + 3
+            if std.bytes.rfind_byte(raw, '@') is .Some(at) && at >= from { a = "${a[0..from]}***${a[at..]}" }
+        }
+        out.push(a)
+    }
+    std.text.join(out, " ")
+}
+
 priv fn parse(args: Vec<str>) -> Options fails { Usage } {
     let o = Options {
         headers: [],
@@ -168,7 +141,8 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
         replay: .None,
         matching: Tests.new(),
         dropping: Tests.new(),
-        command: "leech ${std.text.join(args, " ")}",
+        command: told(args),
+        scope: Scope.new(),
     }
     let match_codes: str = ""
     // As in ffuf, any other matcher takes the place of the default status codes.
@@ -201,6 +175,10 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
         }
         if flag == "-json" {
             o.json = true
+            continue
+        }
+        if flag == "-dry-run" {
+            o.dry = true
             continue
         }
         if flag == "-ic" {
@@ -264,7 +242,10 @@ priv fn parse(args: Vec<str>) -> Options fails { Usage } {
             },
             "-x" => { o.proxy = .Some(proxy_of(flag, v)?) },
             "-replay-proxy" => { o.replay = .Some(proxy_of(flag, v)?) },
+            "-scope" => { o.scope = try { Scope.parse(v)? } catch { BadRequest { why } => fail Usage { why: "-scope: $why" } } },
             "-maxtime-job" => { o.max_job_seconds = number(flag, v, 1, 100_000_000)? },
+            "-maxreq" => { o.max_requests = number(flag, v, 1, MAX_COUNT)? },
+            "-maxdata" => { o.max_data = bytes_of(flag, v)? },
             "-maxtime" => { o.max_seconds = number(flag, v, 1, 100_000_000)? },
             "-H" => o.headers.push(v),
             "-b" => cookies.push(v),
@@ -334,7 +315,7 @@ priv fn trusted(o: Options) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoo
     if o.insecure { return tls.TrustStore.unchecked() }
     try {
         if o.cacert.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(std.sys.Fs.read(o.cacert)?)? }
-    } catch { _ => fail Usage { why: if o.cacert.is_empty() { "cannot load the system certificates" } else { "cannot read certificates from ${o.cacert}" } } }
+    } catch { _ => fail Usage { code: "file", why: if o.cacert.is_empty() { "cannot load the system certificates" } else { "cannot read certificates from ${o.cacert}" } } }
 }
 
 /// Runs one handshake on `fd`, so a TLS problem is one clear error and not a failure per word.
@@ -420,10 +401,17 @@ priv fn reach(origin: Origin, o: Options, proxy: Option<Proxy>, roots: std.sync.
     let host = origin.host.clone()
     let (dialed, port) = if proxy is .Some(p) { (p.host.clone(), p.port) } else { (host.clone(), origin.port) }
     let name = tls_name(origin)?
+    let verdict = o.scope.judge(host)
+    if verdict == .Outside { fail Usage { code: "out_of_scope", why: "$host is outside -scope" } }
+    if verdict == .ByAddress && proxy is .Some(_) { fail Usage { code: "out_of_scope", why: "the proxy looks up $host, so -scope cannot check its address. Add the name to -scope" } }
     let addrs = try {
         std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(dialed)?, port)?
     } catch {
-        _ => fail Usage { why: "cannot resolve $dialed" },
+        _ => fail Usage { code: "unresolved", why: "cannot resolve $dialed" },
+    }
+    if verdict == .ByAddress {
+        addrs = addrs.filter { a => o.scope.has_address(a.ip()) }
+        if addrs.is_empty() { fail Usage { code: "out_of_scope", why: "$host is outside -scope" } }
     }
     for a in addrs {
         for old in [false, true] {
@@ -439,24 +427,24 @@ priv fn reach(origin: Origin, o: Options, proxy: Option<Proxy>, roots: std.sync.
                     std.tasks.Timeout {} => .Some("it did not answer in time"),
                     std.sys.IoError { .. } => .Some("the connection broke"),
                 }
-                if wrong is .Some(why) { fail Usage { why: "cannot use the proxy $dialed:$port: $why" } }
+                if wrong is .Some(why) { fail Usage { code: "proxy", why: "cannot use the proxy $dialed:$port: $why" } }
             }
             let .Some(n) = name else { return Way { addr: a } }
             let offer: Vec<str> = if o.h2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
             let shaken: Result<bool, tls.Error> = try {
                 with_timeout(std.time.seconds(o.timeout.to_i64())) { .Ok(try_handshake(fd, n, roots, old, offer)?) }
             } catch {
-                std.tasks.Timeout {} => fail Usage { why: "the TLS handshake with $host timed out" },
+                std.tasks.Timeout {} => fail Usage { code: "tls", why: "the TLS handshake with $host timed out" },
                 std.sys.IoError { .. } => .Err(tls.Error.Truncated { at: .ServerHello }),
                 e => .Err(e),
             }
             match shaken {
                 .Ok(h2) => return Way { addr: a, old_tls: old, h2: h2 },
-                .Err(e) => if old || !may_be_old(e) { fail Usage { why: "cannot use $host: ${tls_problem(e)}" } },
+                .Err(e) => if old || !may_be_old(e) { fail Usage { code: if e is .Cert { .. } { "certificate" } else { "tls" }, why: "cannot use $host: ${tls_problem(e)}" } },
             }
         }
     }
-    fail Usage { why: "cannot connect to ${if proxy is .Some(_) { "the proxy " } else { "" }}$dialed:$port" }
+    fail Usage { code: if proxy is .Some(_) { "proxy" } else { "unreachable" }, why: "cannot connect to ${if proxy is .Some(_) { "the proxy " } else { "" }}$dialed:$port" }
 }
 
 priv fn load(path: str) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
@@ -467,7 +455,7 @@ priv fn load(path: str) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails
             std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
         }
     } catch {
-        std.sys.IoError { .. } => fail Usage { why: "cannot read wordlist $path" },
+        std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot read wordlist $path" },
     }
 }
 
@@ -478,8 +466,8 @@ priv fn request(o: Options) -> Spec needs { std.sys.Fs } fails { Usage } {
         return Spec { url: o.url.clone(), method: method, headers: o.headers.clone(), body: o.body.clone() }
     }
     let text = try { std.sys.Fs.read_text(o.request)? } catch {
-        std.sys.IoError { .. } => fail Usage { why: "cannot read request file ${o.request}" },
-        std.Malformed { .. } => fail Usage { why: "request file ${o.request} is not UTF-8 text" },
+        std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot read request file ${o.request}" },
+        std.Malformed { .. } => fail Usage { code: "file", why: "request file ${o.request} is not UTF-8 text" },
     }
     let s = try { Spec.from_raw(text, o.proto)? } catch { BadRequest { why } => fail Usage { why } }
     if !o.url.is_empty() { s.url = o.url.clone() }
@@ -533,7 +521,7 @@ priv fn run(o: Options) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Tls
     map.close() ?? ()
     match done {
         .Ok(finished) => finished,
-        .Err(e) => fail Usage { why: e.why },
+        .Err(e) => fail e,
     }
 }
 
@@ -558,7 +546,7 @@ priv fn load_all(o: Options, wanted: Vec<(str, str)>) -> (std.ReadMap, Vec<List>
         lists.push(list_of(o, wanted[0].1, 0, map.len()))
     }
     // Finding words by number takes an index, which a plain run does without.
-    if wanted.len() > 1 || !o.output.is_empty() || o.json || (!o.silent && std.sys.Stdio.is_tty(2)) {
+    if wanted.len() > 1 || !o.output.is_empty() || o.json || o.dry || (!o.silent && std.sys.Stdio.is_tty(2)) {
         for k in 0..lists.len() { lists[k].index(map.view_of(), o.skip_comments) }
     }
     (map, lists)
@@ -573,13 +561,32 @@ priv fn launch(o: Options, specs: Vec<Spec>, list: [u8], lists: Vec<List>) -> u8
     let bases: Vec<Base> = []
     for s in specs { bases.push(base_of(o, s.clone(), lists, 0)?) }
     let template = compiled(bases[0], o.proxy)?
+    if o.dry { return rehearse(o, bases, template.origin())? }
     let roots = std.sync.Shared.new(if template.secure { trusted(o)? } else { tls.TrustStore.new() })
     let done = try scan(o, move template, bases, list, lists, roots)
     std.sync.Shared.release(move roots)
     match done {
         .Ok(finished) => finished,
-        .Err(e) => fail Usage { why: e.why },
+        .Err(e) => fail e,
     }
+}
+
+/// Says what a scan would send, for -dry-run.
+priv fn rehearse(o: Options, bases: Vec<Base>, origin: Origin) -> u8 needs { std.sys.Stdio } fails { Usage } {
+    for b in bases { let _ = compiled(b, o.proxy)? }
+    if o.scope.judge(origin.host) == .Outside { fail Usage { code: "out_of_scope", why: "${origin.host} is outside -scope" } }
+    let n: u64 = if o.calibrate { PROBE_GROUPS * 2 } else { 0 }
+    for b in bases { n += b.reading.total() }
+    let more = o.follow || o.recursion != .Off || o.replay is .Some(_)
+    let over = o.max_requests > 0 && n > o.max_requests
+    let seconds = if o.rate > 0 { (if over { o.max_requests } else { n }) / o.rate } else { 0 }
+    let line = if o.json {
+        "{\"schema\":$SCHEMA,\"requests\":$n,\"may_grow\":$more,\"over_budget\":$over,\"least_seconds\":$seconds}\n"
+    } else {
+        "$n requests to ${origin.authority()}${if more { ", and more for what turns up" } else { "" }}${if over { ", of which -maxreq lets ${o.max_requests} through" } else { "" }}${if seconds > 0 { ", over at least $seconds s" } else { "" }}. Nothing was sent\n"
+    }
+    try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => return 2 }
+    0
 }
 
 /// The name a TLS server has to prove, or `.None` for plain http.
@@ -601,6 +608,8 @@ priv fn crew(job: Job, list: [u8], mut board: Board, threads: u64, roots: std.sy
         }
     }
     board = std.sync.Mutex.into_inner(move gate)
+    // Only now, so that the requests under way got their replies.
+    if job.spent.load(.Relaxed) { job.stop.store(true, .Relaxed) }
     let all = Report.new()
     for r in move done {
         if move r is .Some(r) { all.add(move r) } else { all.broke = true }
@@ -635,7 +644,7 @@ priv fn chase(o: Options, mut job: Job, list: [u8], mut board: Board, threads: u
         try {
             job.aim(reach(job.origin, o, o.proxy, roots)?)
             all.add(crew(job, list, mut board, threads, roots)?)
-        } catch { Usage { why } => {
+        } catch { Usage { why, .. } => {
             all.stats.failed += job.seeds.len()
             board.done += job.seeds.len()
             board.failed += job.seeds.len()
@@ -654,7 +663,7 @@ priv fn probe_words() -> std.bytes.Bytes needs { std.sys.Random } fails { Usage 
     for prefix in ["admin", ".htaccess", ""] {
         for size in [16u64, 8u64] {
             out.push_str(prefix)
-            let noise = try { std.sys.Random.bytes(size)? } catch { std.os.Errno { .. } => fail Usage { why: "no random numbers for -ac" } }
+            let noise = try { std.sys.Random.bytes(size)? } catch { std.os.Errno { .. } => fail Usage { code: "internal", why: "no random numbers for -ac" } }
             for b in noise { out.push_byte('a' + b % 26) }
             out.push_byte('\n')
         }
@@ -670,7 +679,7 @@ priv fn scan(o: Options, move template: Template, move bases: Vec<Base>, list: [
     if !o.dir.is_empty() {
         try {
             std.sys.Fs.make_dir_all(o.dir)?
-        } catch { std.sys.IoError { .. } => fail Usage { why: "cannot create ${o.dir}" } }
+        } catch { std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot create ${o.dir}" } }
     }
     let room = std.os.nofile_soft_limit()
     let conns = std.num.min(o.conns, if room > 64 { room - 32 } else { 32 })
@@ -705,6 +714,15 @@ priv fn scan(o: Options, move template: Template, move bases: Vec<Base>, list: [
         stop_fd: -1,
         stop: std.sync.Atomic.new(false),
         cursor: std.sync.Atomic.new(0u64),
+        scope: o.scope.clone(),
+        max_requests: o.max_requests,
+        max_data: o.max_data,
+        requests: std.sync.Atomic.new(0u64),
+        data: std.sync.Atomic.new(0u64),
+        spent: std.sync.Atomic.new(false),
+        hold: std.sync.Atomic.new(0u64),
+        strikes: std.sync.Atomic.new(0u64),
+        paused: std.sync.Atomic.new(0u64),
     }
     job.aim(way)
     if o.h2 && !way.h2 && !o.silent { std.sys.Stdio.eprintln("leech: ${if job.origin.secure { "the server does not offer HTTP/2" } else { "HTTP/2 needs https" }}, so this uses HTTP/1.1") }
@@ -738,7 +756,9 @@ priv fn calibrate(o: Options, mut job: Job, list: [u8], roots: std.sync.Shared<t
     let reading = std.mem.replace(mut job.reading, Reading { lists: probes, skip_comments: false, lockstep: true, rows: PROBE_GROUPS * 2 })
     let board = Board { live: false, total: 0, began: 0 }
     let report = pass(o, mut job, words, mut board, 1, roots)?
-    if report.broke { fail Usage { why: "a worker stopped early during -ac" } }
+    if report.broke { fail Usage { code: "internal", why: "a worker stopped early during -ac" } }
+    if job.stop.load(.Relaxed) && job.over() is .Some(h) { fail Usage { code: "budget", why: "stopped by ${h.name()} during -ac" } }
+    if board.halt == .Throttled { fail Usage { code: "throttled", why: too_busy(board) } }
     for g in 0..PROBE_GROUPS {
         let group: Vec<Response> = []
         for p in report.hits { if p.word.row / 2 == g { group.push(p.reply) } }
@@ -748,6 +768,10 @@ priv fn calibrate(o: Options, mut job: Job, list: [u8], roots: std.sync.Shared<t
     job.probing = false
     job.reading = move reading
     job.cursor = std.sync.Atomic.new(0u64)
+}
+
+priv fn too_busy(b: Board) -> str {
+    if b.asked > 0 { "stopped: the target asked for a pause of ${b.asked} s, and $MAX_PAUSE s is the most leech waits" } else { "stopped: the target refused more requests even after $MAX_STRIKES pauses in a row" }
 }
 
 /// Calibrates if asked to, runs the wordlist, then again for each directory if recursing, and
@@ -766,15 +790,16 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         stop_failing: if o.stop_failing { std.num.max(2 * threads * job.most_conns, 50) } else { 0 },
     }
     let at = std.sys.Clock.wall()
-    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => fail Usage { why: "cannot watch for Ctrl-C" } }
+    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => fail Usage { code: "internal", why: "cannot watch for Ctrl-C" } }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { job.stop_fd = fd.raw_fd() }
     let done = try sweep(o, mut job, mut bases, list, lists, mut board, threads, roots)
     std.sys.Signals.close(move signals) ?? ()
     let all = match done {
         .Ok(found) => found,
-        .Err(e) => fail Usage { why: e.why },
+        .Err(e) => fail e,
     }
     let ns = std.perf.now_ns() - began
+    if board.halt == .No && job.over() is .Some(h) { board.halt = h }
     if job.live { std.sys.Stdio.write_err_bytes(CLEAR_LINE) ?? () }
     let finished = !job.stop.load(.Relaxed)
     let sum = all.stats
@@ -782,7 +807,7 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         let keys: Vec<str> = []
         for l in lists { keys.push(l.key.clone()) }
         let file = written(Run { command: o.command.clone(), bases: move bases, keys: keys, at: at }, o.format, mut all.hits, list)
-        try { std.sys.Fs.write(o.output, file.into_vec())? } catch { std.sys.IoError { .. } => fail Usage { why: "cannot write ${o.output}" } }
+        try { save(o.output, file)? } catch { std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot write ${o.output}" } }
     }
     if !o.silent || sum.failed > 0 || (o.json && !finished) {
         let tips = if o.silent { [] } else {
@@ -800,16 +825,18 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         }
         if o.json {
             let line = std.bytes.Bytes.new()
-            put_summary(sum, ns, if finished { "" } else { board.halt.name() }, tips, mut line)
+            put_summary(sum, ns, job.paused.load(.Relaxed), if finished { "" } else { board.halt.name() }, tips, mut line)
             std.sys.Stdio.write_err_bytes(line) ?? ()
         } else {
             let rate = sum.replies * 1_000_000 / (ns / 1000 + 1)
             std.sys.Stdio.eprintln("${sum.replies} replies in ${ns / 1_000_000} ms ($rate/s), ${sum.hits} hits, ${sum.failed} words failed")
             if o.auto && !o.silent { std.sys.Stdio.eprintln("-p auto: went up to ${sum.depth} requests in flight per connection") }
+            if sum.put_back > 0 { std.sys.Stdio.eprintln("${sum.put_back} requests sent again, after pauses of ${job.paused.load(.Relaxed) / 1_000_000} ms in all") }
+            if sum.outside > 0 { std.sys.Stdio.eprintln("${sum.outside} redirects not followed, since they lead outside -scope") }
             for t in tips { std.sys.Stdio.eprintln("tip: ${t.text}") }
         }
     }
-    if all.broke { fail Usage { why: "a worker stopped early, so the results are incomplete" } }
+    if all.broke { fail Usage { code: "internal", why: "a worker stopped early, so the results are incomplete" } }
     // The JSON totals say why it stopped.
     if o.json && !finished { return if board.halt == .No { 130 } else { 1 } }
     match board.halt {
@@ -823,6 +850,18 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         },
         .Busy => {
             std.sys.Stdio.eprintln("leech: stopped by -sa: more than 20% of recent replies were 429 Too Many Requests")
+            return 1
+        },
+        .Throttled => {
+            std.sys.Stdio.eprintln("leech: ${too_busy(board)}")
+            return 1
+        },
+        .Requests => {
+            std.sys.Stdio.eprintln("leech: stopped by -maxreq after ${o.max_requests} requests")
+            return 1
+        },
+        .Data => {
+            std.sys.Stdio.eprintln("leech: stopped by -maxdata after ${job.data.load(.Relaxed)} bytes")
             return 1
         },
         .Time => {
@@ -839,7 +878,7 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
 /// Sends the requests behind `hits` once more, through -replay-proxy, and leaves `job` as it was.
 priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8], threads: u64, roots: std.sync.Shared<tls.TrustStore>) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Usage } {
     let clear: str = if job.live { CLEAR_LINE } else { "" }
-    let found: Option<Way> = try { .Some(reach(job.origin, o, o.replay, roots)?) } catch { Usage { why } => {
+    let found: Option<Way> = try { .Some(reach(job.origin, o, o.replay, roots)?) } catch { Usage { why, .. } => {
         std.sys.Stdio.eprintln("${clear}leech: ${hits.len()} matches not replayed: $why")
         .None
     } }
@@ -854,6 +893,7 @@ priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8],
     job.depth = 1
     job.follow = false
     job.wary = false
+    job.patient = false
     job.probing = true
     job.stop.store(false, .Relaxed)
     // The wordlist itself is spent.
@@ -862,6 +902,7 @@ priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8],
     let sent = try crew(job, list, mut Board { live: false, total: 0, began: 0 }, threads, roots)
     job.again = []
     job.probing = false
+    job.patient = true
     job.wary = wary
     job.follow = follow
     job.template = move template
@@ -872,7 +913,7 @@ priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8],
         .Ok(r) => if r.stats.replies < hits.len() {
             std.sys.Stdio.eprintln("${clear}leech: ${hits.len() - r.stats.replies} of ${hits.len()} matches did not get through the replay proxy")
         },
-        .Err(e) => fail Usage { why: e.why },
+        .Err(e) => fail e,
     }
 }
 
@@ -906,7 +947,7 @@ priv fn sweep(o: Options, mut job: Job, mut bases: Vec<Base>, list: [u8], lists:
             if !job.silent { std.sys.Stdio.eprintln("${clear}leech: ${bases[b].spec.url} was cut short by -maxtime-job after ${o.max_job_seconds} s") }
         }
         // Not after Ctrl-C, and not when the target is gone.
-        let wanted = board.halt != .Failing && (board.halt != .No || !job.stop.load(.Relaxed))
+        let wanted = board.halt != .Failing && board.halt != .Throttled && (board.halt != .No || !job.stop.load(.Relaxed))
         if o.replay is .Some(_) && !found.hits.is_empty() && wanted { replay(o, mut job, bases[b], found.hits, list, threads, roots)? }
         found.dirs.sort_by_key({ d => (d.row, d.at, d.ext) })
         let v = Values.new(job.reading)
@@ -930,25 +971,53 @@ priv fn sweep(o: Options, mut job: Job, mut bases: Vec<Base>, list: [u8], lists:
     all
 }
 
+/// Whether `path` is a link, a device or the like, and not a file or nothing.
+priv fn is_special(path: str) -> bool needs { std.sys.Fs } {
+    try { !(std.sys.Fs.lstat(path)?.kind is .File) } catch { std.sys.IoError { .. } => false }
+}
+
 /// Checks that the output file can be written, so a long scan does not end in an error. An existing
 /// file keeps its contents until there are results to replace them.
 priv fn check_output(path: str) needs { std.sys.Fs } fails { Usage } {
     try {
-        std.sys.Fs.close(std.sys.Fs.open(path, .ReadWriteCreate)?)?
-    } catch { std.sys.IoError { .. } => fail Usage { why: "cannot write $path" } }
+        std.sys.Fs.close(std.sys.Fs.open(path, .Append)?)?
+    } catch { std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot write $path" } }
+}
+
+/// Writes the output file. `Fs.write` puts a new file in place of the old one, so that it is never
+/// half written. That would cut a link and cannot work for a device or in a folder that takes no
+/// new files, so there it is written directly.
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_special(path) {
+        let wrote = try std.sys.Fs.write(path, bytes.to_vec())
+        if wrote is .Err(e) { if !(e.kind is .Denied) { fail e } } else { return }
+    }
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
     let args = std.os.args()
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
-        std.sys.Stdio.eprintln(USAGE)
+        std.sys.Stdio.eprintln(usage())
         return if args.is_empty() { 2 } else { 0 }
+    }
+    if args[0] == "-help-json" || args[0] == "--help-json" {
+        try { std.sys.Stdio.write_out(help_json())? } catch { std.sys.IoError { .. } => return 2 }
+        return 0
     }
     try {
         provide { std.tasks.PoolTasks } { run(parse(args)?)? }
     } catch {
-        Usage { why } => {
-            std.sys.Stdio.eprintln("leech: $why")
+        Usage { why, code } => {
+            if args.contains("-json") {
+                let line = std.bytes.Bytes.new()
+                put_error(code, why, mut line)
+                std.sys.Stdio.write_err_bytes(line) ?? ()
+            } else {
+                std.sys.Stdio.eprintln("leech: $why")
+            }
             2
         },
     }

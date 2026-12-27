@@ -1,0 +1,149 @@
+namespace leech
+
+/// The same as in package.blood.
+const VERSION: str = "0.2.0"
+/// The version of all JSON that leech prints, described in schema/. Adding a field keeps it.
+pub const SCHEMA: u64 = 1
+
+/// One flag, for -h and -help-json. `parse` in main.blood reads them.
+struct Flag {
+    name: str
+    /// What follows it, or empty for a switch.
+    value: str = ""
+    start: str = ""
+    /// The words it takes, if only certain ones.
+    choices: Vec<str> = []
+    /// It can be given more than once.
+    many: bool = false
+    text: str
+}
+
+priv fn flags() -> Vec<Flag> {
+    let codes = "200-299,301,302,307,401,403,405,500"
+    [
+        Flag { name: "-u", value: "URL", text: "http or https target, with FUZZ where the word goes (path or query)" },
+        Flag { name: "-w", value: "FILE[:KEY]", many: true, text: "wordlist, one word per line (- reads stdin), for KEY instead of FUZZ. Several can also be separated by commas" },
+        Flag { name: "-mode", value: "MODE", start: "clusterbomb", choices: ["clusterbomb", "pitchfork", "sniper"], text: "how several lists combine. clusterbomb: every combination, pitchfork: line by line together, sniper: one list, tried at each §marked§ position in turn" },
+        Flag { name: "-request", value: "FILE", text: "read the request from a file, such as one saved from Burp" },
+        Flag { name: "-request-proto", value: "P", start: "https", choices: ["http", "https"], text: "scheme for -request" },
+        Flag { name: "-H", value: "'N: V'", many: true, text: "add a header, may hold FUZZ" },
+        Flag { name: "-b", value: "'N=V; M=W'", many: true, text: "add cookies, may hold FUZZ" },
+        Flag { name: "-X", value: "METHOD", start: "GET", text: "request method. With -d it is POST unless given" },
+        Flag { name: "-d", value: "DATA", text: "request body, may hold FUZZ" },
+        Flag { name: "-r", text: "follow redirects, up to 10 per word" },
+        Flag { name: "-recursion", text: "scan the directories that turn up too; -u must end in FUZZ" },
+        Flag { name: "-recursion-depth", value: "N", start: "0", text: "how deep to go, 0 for no limit" },
+        Flag { name: "-recursion-strategy", value: "S", start: "default", choices: ["default", "greedy"], text: "default: words that redirect to themselves plus /, greedy: every match" },
+        Flag { name: "-e", value: ".php,.bak", text: "also try each word with these extensions" },
+        Flag { name: "-ic", text: "ignore comments in the wordlist" },
+        Flag { name: "-rate", value: "N", text: "requests per second at most" },
+        Flag { name: "-ac", text: "learn what a miss looks like from random words, and filter it out" },
+        Flag { name: "-t", value: "N", start: "40", text: "connections" },
+        Flag { name: "-x", value: "URL", text: "proxy: http://host:port or socks5://host:port, with user:password@ if needed" },
+        Flag { name: "-replay-proxy", value: "URL", text: "send the matches once more, through this proxy" },
+        Flag { name: "-p", value: "N", start: "1", text: "requests in flight per connection, HTTP pipelining. auto: raise it up to 16 while that is faster and the target keeps up" },
+        Flag { name: "-threads", value: "N", start: "1", text: "worker threads" },
+        Flag { name: "-k", text: "accept any https certificate" },
+        Flag { name: "-cacert", value: "FILE", text: "trust the PEM certificates in FILE instead of the system's" },
+        Flag { name: "-timeout", value: "N", start: "10", text: "seconds to wait for a reply" },
+        Flag { name: "-sf", text: "stop when more than 95% of recent replies are 403 Forbidden" },
+        Flag { name: "-se", text: "stop when the target no longer answers" },
+        Flag { name: "-sa", text: "-sf and -se, and stop when more than 20% are 429 Too Many Requests" },
+        Flag { name: "-scope", value: "LIST", text: "connect to these servers only, redirects included: hosts, *.domains, addresses and blocks such as 10.0.0.0/8, separated by commas" },
+        Flag { name: "-dry-run", text: "check the flags and count the requests, but send nothing" },
+        Flag { name: "-maxreq", value: "N", text: "stop after sending N requests, repeated ones included" },
+        Flag { name: "-maxdata", value: "SIZE", text: "stop after SIZE bytes sent and received, such as 500K, 20M or 1G" },
+        Flag { name: "-maxtime", value: "N", text: "stop after N seconds" },
+        Flag { name: "-maxtime-job", value: "N", text: "spend at most N seconds on each directory or sniper position" },
+        Flag { name: "-http2", text: "use HTTP/2 if an https server offers it" },
+        Flag { name: "-mc", value: "CODES", start: codes, text: "match status codes, such as 200,300-399 or all. Off if only other matchers are given" },
+        Flag { name: "-ms", value: "N,N-N", text: "match by size" },
+        Flag { name: "-mw", value: "N,N-N", text: "match by words" },
+        Flag { name: "-ml", value: "N,N-N", text: "match by lines" },
+        Flag { name: "-mr", value: "REGEX", text: "match headers and body, may hold FUZZ" },
+        Flag { name: "-mmode", value: "MODE", start: "or", choices: ["or", "and"], text: "or: any one match is enough, and: all are needed" },
+        Flag { name: "-fc", value: "CODES", text: "filter out status codes" },
+        Flag { name: "-fs", value: "N,N-N", text: "filter out by size" },
+        Flag { name: "-fw", value: "N,N-N", text: "filter out by words" },
+        Flag { name: "-fl", value: "N,N-N", text: "filter out by lines" },
+        Flag { name: "-fr", value: "REGEX", text: "filter out by headers and body, may hold FUZZ" },
+        Flag { name: "-fmode", value: "MODE", start: "or", choices: ["or", "and"], text: "or: any one filter drops it, and: all are needed" },
+        Flag { name: "-o", value: "FILE", text: "also write the matches to FILE" },
+        Flag { name: "-of", value: "FORMAT", start: "json", choices: ["json", "csv"], text: "format of that file" },
+        Flag { name: "-od", value: "DIR", text: "save the request and reply of every match in DIR" },
+        Flag { name: "-v", text: "show the full URL, redirect target and file of every match" },
+        Flag { name: "-c", text: "colour the matches by status" },
+        Flag { name: "-json", text: "print matches as JSON lines, and the totals as JSON on stderr" },
+        Flag { name: "-s", text: "print only the words that matched, without totals and tips" },
+        Flag { name: "-h", text: "print this help" },
+        Flag { name: "-help-json", text: "print this help as JSON" },
+    ]
+}
+
+/// The column where descriptions start, and the one they end before.
+priv const INDENT: u64 = 20
+priv const WIDTH: u64 = 92
+
+pub fn usage() -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("leech $VERSION: a fast, small web fuzzer\n\n  leech -u http://host/FUZZ -w words.txt [options]\n\n")
+    for f in flags() {
+        let left = "  ${f.name}${if f.value.is_empty() { "" } else { " ${f.value}" }}"
+        out.push_str(left)
+        let at = left.len()
+        let notes: str = if f.start.is_empty() { "" } else { " (${f.start})" }
+        for word in "${f.text}$notes${if f.many { " (repeatable)" } else { "" }}".split(" ") {
+            if at + 1 + word.len() > WIDTH {
+                out.push_byte('\n')
+                at = 0
+            }
+            // The first word lines up with the others, unless the flag is too long for that.
+            let gap = if at < INDENT { INDENT - at } else if at == left.len() { 2 } else { 1 }
+            for _ in 0..gap { out.push_byte(' ') }
+            out.push_str(word)
+            at += gap + word.len()
+        }
+        out.push_byte('\n')
+    }
+    out.into_str_lossy()
+}
+
+priv fn put_list(mut out: std.bytes.Bytes, items: Vec<str>) {
+    out.push_byte('[')
+    for k in 0..items.len() {
+        if k > 0 { out.push_byte(',') }
+        std.json.push_str(mut out, items[k])
+    }
+    out.push_byte(']')
+}
+
+/// Everything a program needs to know to run leech and to read what it says.
+pub fn help_json() -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"schema\":$SCHEMA,\"name\":\"leech\",\"version\":\"$VERSION\",\"flags\":[")
+    let first = true
+    for f in flags() {
+        out.push_str(if first { "{\"flag\":" } else { ",{\"flag\":" })
+        first = false
+        std.json.push_str(mut out, f.name)
+        out.push_str(",\"value\":")
+        if f.value.is_empty() { out.push_str("null") } else { std.json.push_str(mut out, f.value) }
+        out.push_str(",\"default\":")
+        if f.start.is_empty() { out.push_str("null") } else { std.json.push_str(mut out, f.start) }
+        out.push_str(",\"choices\":")
+        put_list(mut out, f.choices)
+        out.push_str(",\"repeatable\":${f.many},\"text\":")
+        std.json.push_str(mut out, f.text)
+        out.push_byte('}')
+    }
+    out.push_str("],\"exit_codes\":{\"0\":\"done\",\"1\":\"leech stopped itself, the results are incomplete\",\"2\":\"it could not run or finish, with the reason on stderr\",\"130\":\"interrupted, the results are incomplete\"},\"stopped\":")
+    let stops: Vec<str> = [""]
+    for h in [Halt.No, .Throttled, .Forbidden, .Failing, .Busy, .Requests, .Data, .Time] { stops.push(h.name()) }
+    put_list(mut out, stops)
+    out.push_str(",\"tips\":")
+    put_list(mut out, ["words_failed", "rate_limited", "blocked", "mostly_same_size", "mostly_matches", "waiting"])
+    out.push_str(",\"errors\":")
+    put_list(mut out, ["usage", "file", "out_of_scope", "unresolved", "unreachable", "proxy", "certificate", "tls", "throttled", "budget", "internal"])
+    out.push_str("}\n")
+    out
+}

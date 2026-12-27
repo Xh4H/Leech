@@ -1,0 +1,46 @@
+namespace leech
+
+/// The longest pause a target can ask for. One that wants more ends the scan.
+pub const MAX_PAUSE: u64 = 120
+/// How many pauses in a row may bring nothing but more refusals.
+pub const MAX_STRIKES: u64 = 6
+priv const SECOND: u64 = 1_000_000_000
+
+/// Reads a date such as `Sun, 06 Nov 1994 08:49:37 GMT`, the one form servers may still write.
+priv fn http_date(text: [u8]) -> Option<i64> {
+    // Years far from now would not fit in a timestamp.
+    if text.len() != 29 || !std.bytes.starts_with(text[12..29], b"20") { return .None }
+    let month: u64 = 0
+    let names: [u8] = b"JanFebMarAprMayJunJulAugSepOctNovDec"
+    for m in 0..12 { if std.bytes.starts_with(text[8..11], names[m * 3..m * 3 + 3]) { month = m + 1 } }
+    if month == 0 { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(text[12..16])
+    out.push_str(if month < 10 { "-0" } else { "-" })
+    out.push_u64(month)
+    out.push_byte('-')
+    out.push_bytes(text[5..7])
+    out.push_byte('T')
+    out.push_bytes(text[17..25])
+    out.push_byte('Z')
+    try { .Some(std.time.parse_rfc3339(out.into_str_lossy())?.ns / 1_000_000_000) } catch { std.Malformed { .. } => .None }
+}
+
+/// The seconds that the Retry-After header in `head` asks to wait. A date counts from the reply's
+/// own Date, so the two clocks need not agree.
+pub fn retry_after(head: [u8]) -> Option<u64> {
+    let text = header_value(head, "Retry-After")
+    let seconds = std.num.parse_u64(text.trim()) ?? std.u64.MAX
+    if seconds < std.u64.MAX { return .Some(seconds) }
+    let .Some(then) = http_date(text) else { return .None }
+    let .Some(now) = http_date(header_value(head, "Date")) else { return .None }
+    .Some(if then > now { (then - now).to_u64() } else { 0 })
+}
+
+/// How long to pause after `strikes` refusals in a row: 1 s, then twice as long each time, of which
+/// up to half is left to chance, and never less than the `asked` seconds. `noise` is any number.
+pub fn pause_ns(strikes: u64, asked: u64, noise: u64) -> u64 {
+    let half = (SECOND / 2) << std.num.min(std.num.max(strikes, 1), MAX_STRIKES) - 1
+    let own = half + noise % half
+    if asked == 0 { own } else { std.num.max(own, asked * SECOND + noise % (SECOND / 4)) }
+}

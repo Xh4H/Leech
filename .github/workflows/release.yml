@@ -87,13 +87,26 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      # Both are for the attestations.
+      id-token: write
+      attestations: write
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
+      - run: SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 release/sbom.py > leech.spdx.json
+      # Signed statements of which commit and workflow made the archives, and of what is in them.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: leech-*.tar.gz
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: leech-*.tar.gz
+          sbom-path: leech.spdx.json
       - run: |
           sha256sum leech-*.tar.gz > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "leech ${GITHUB_REF_NAME#v}" leech-*.tar.gz SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "leech ${GITHUB_REF_NAME#v}" leech-*.tar.gz SHA256SUMS.txt leech.spdx.json
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

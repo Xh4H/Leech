@@ -50,7 +50,14 @@ Network delay changes the comparison. With a simulated 20 ms round trip, Leech a
 
 ## Install
 
-Choose a prebuilt archive from the [latest release](https://github.com/Xh4H/Leech/releases/latest). No compiler or GitHub account is required.
+With [Homebrew](https://brew.sh), on macOS or Linux:
+
+```sh
+brew tap xh4h/leech https://github.com/Xh4H/Leech
+brew install xh4h/leech/leech
+```
+
+Or choose a prebuilt archive from the [latest release](https://github.com/Xh4H/Leech/releases/latest). No compiler or GitHub account is required.
 
 | System | Processor | Download |
 | --- | --- | --- |

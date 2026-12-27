@@ -4,7 +4,7 @@
 
 [Inputs](#inputs) · [Saved requests](#saved-requests) · [Matching and filtering](#matching-and-filtering) · [CLI reference](cli.md)
 
-Only test systems you own or have permission to test. Check [scope and rate limits](networking.md) before running a test. Use `leech -h` to see the installed build’s help without sending requests.
+Only test systems you own or have permission to test. Check [scope and rate limits](networking.md) before running a test. Use `leech -h` to see the installed build’s help, or `-dry-run` to count the requests, without sending any.
 
 ## Inputs
 

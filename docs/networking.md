@@ -2,7 +2,7 @@
 
 [Leech](../README.md) / [Documentation](README.md)
 
-[Limits](#rate-and-time-limits) · [Redirects](#redirects-and-recursion) · [Proxies](#proxies) · [Pipelining](#pipelining) · [HTTP/2](#http2) · [HTTPS](#https)
+[Limits](#rate-and-time-limits) · [Pauses](#pauses) · [Scope](#staying-in-scope) · [Redirects](#redirects-and-recursion) · [Proxies](#proxies) · [Pipelining](#pipelining) · [HTTP/2](#http2) · [HTTPS](#https)
 
 ## Rate and time limits
 
@@ -13,14 +13,36 @@
 | `-sf` | Stops when more than 95% of recent replies are 403 after more than 50 replies. Older replies carry less weight. |
 | `-se` | Stops after consecutive failures reach twice the connection count, with a minimum threshold of 50. |
 | `-sa` | Combines both checks and also stops when more than 20% of recent replies are 429. |
+| `-maxreq` | Never sends more requests than this, counting retries, redirects, calibration and replays. The last ones still get their replies. |
+| `-maxdata` | Stops once this many bytes were sent and received. It can go over by 64 KB per thread, and drops replies still under way. |
 | `-maxtime` | Limits total run time in seconds. |
 | `-maxtime-job` | Limits time for one directory or position. The next job can still run. |
 
 If Leech stops the entire run itself, it saves available results and returns exit code 1. See [exit codes](output.md#exit-codes).
 
+## Pauses
+
+When the target answers 429 Too Many Requests, or 503 with a `Retry-After` header, all connections pause and those words are sent again afterwards. The pause is at least as long as `Retry-After` says. Without that header it is up to 1 s, and up to twice as long each time a pause did not help, with some chance in it so that several runs do not return at once.
+
+Leech stops with exit code 1 when six pauses in a row did not help, or when the target asks for more than 120 s. To treat 429 as a result instead, ask for it with `-mc all` or `-mc 200,429`. For `-sa`, a 429 counts even if its word is sent again.
+
+## Staying in scope
+
+`-scope` names the only servers Leech may connect to. It refuses any other, whether that is the target or a redirect that `-r` would follow.
+
+```sh
+leech -u https://app.example.com/FUZZ -w words.txt -r -scope 'app.example.com,*.cdn.example.com,10.0.0.0/8'
+```
+
+`example.com` means that host alone, and `*.example.com` every name below it. A host that is not named is still in scope if it resolves to an address or block on the list, and Leech then connects to that address only. Ports do not matter.
+
+A redirect out of scope is not followed, and the redirect itself is judged like any reply. If that only shows once the name is looked up, the word counts as failed. Scope is about connections: a `Host` header given with `-H` is not checked.
+
+`-dry-run` checks the flags, wordlists and scope and prints how many requests the run would send, without connecting to anything.
+
 ## Redirects and recursion
 
-Leave redirects off if permission covers only the original host. With `-r`, Leech can contact other domains even though it withholds cookies and credentials from them.
+Without `-scope`, leave redirects off if permission covers only the original host. With `-r`, Leech can contact other domains even though it withholds cookies and credentials from them.
 
 Leech follows up to ten redirects per word and evaluates the last response. It follows redirects on the same server immediately. Requests to other servers and upgrades from HTTP to HTTPS wait until the current pass finishes, so those results appear later.
 

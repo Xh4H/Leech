@@ -4,7 +4,7 @@
 
 [Inputs](#inputs) · [Request](#request) · [Network](#network) · [Limits](#limits) · [Matching and filtering](#matching-and-filtering) · [Output](#output)
 
-This page covers the option names accepted by [the argument parser](../src/main.blood). Flags are case-sensitive. The help flags `-h` and `--help` must come first. Both print the installed build’s help to stderr and return 0. Running Leech without arguments prints help and returns 2.
+This page covers the option names accepted by [the flag table](../src/core/help.blood). Flags are case-sensitive. The help flags `-h` and `--help` must come first. Both print the installed build’s help to stderr and return 0. Running Leech without arguments prints help and returns 2. `-help-json` or `--help-json`, also first, prints the same as [JSON](output.md#help-as-json) on stdout.
 
 Only test systems you own or have permission to test. See [networking and limits](networking.md) for scope and load considerations.
 
@@ -54,6 +54,10 @@ A URL or a saved request is required. See [saved requests](usage.md#saved-reques
 | --- | --- | --- |
 | `-rate` | Requests per second | Shared rate cap. Unlimited by default. |
 | `-timeout` | Seconds | Time to wait for a reply. Default 10. |
+| `-scope` | List | [Servers Leech may connect to](networking.md#staying-in-scope): hosts, `*.domains`, addresses and blocks. Any by default. |
+| `-dry-run` | Switch | Check the flags and count the requests, but send nothing. Off by default. |
+| `-maxreq` | Integer | Most requests to send. Unset by default. |
+| `-maxdata` | Bytes, or `500K`, `20M`, `1G` | Most data to send and receive. Unset by default. |
 | `-maxtime` | Seconds | Total time limit. Unset by default. |
 | `-maxtime-job` | Seconds | Per-job time limit. Unset by default. |
 | `-sf` | Switch | Stop on sustained 403 responses. |
@@ -81,7 +85,7 @@ The default status set is `200-299,301,302,307,401,403,405,500`. Specifying anot
 
 | Flag | Value | Meaning and default |
 | --- | --- | --- |
-| `-json` | Switch | Stream JSON matches to stdout and a summary to stderr. |
+| `-json` | Switch | Stream JSON matches to stdout and a summary, or the error, to stderr. |
 | `-o` | File | Save matches in wordlist order. |
 | `-of` | `json`, `csv` | File format. Default is `json`. |
 | `-od` | Directory | Keep request and response files. These can contain secrets. |

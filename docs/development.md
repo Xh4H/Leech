@@ -11,13 +11,15 @@ The application shares the `leech` namespace. Run Blood commands from the reposi
 | Path | Contents |
 |---|---|
 | [src/main.blood](../src/main.blood) | CLI entry point, options and job setup |
-| [src/core/](../src/core/) | Worker engine, wordlists, filters, result output, `-p auto` and tips |
+| [src/core/](../src/core/) | Worker engine, wordlists, filters, result output, `-p auto`, pauses, scope, tips and help |
 | [src/http/](../src/http/) | Request templates, response parsing, redirects and decompression |
 | [src/http/h2/](../src/http/h2/) | HTTP/2 framing and HPACK |
 | [src/transport/](../src/transport/) | Proxy connections and TLS 1.2 |
 | [src/leech_tests.blood](../src/leech_tests.blood) | Blood unit tests |
+| [schema/](../schema/) | JSON Schema of the output |
 | [tests/e2e.py](../tests/e2e.py) | End-to-end tests with local servers |
 | [bench/](../bench/) | Benchmark driver and macOS server |
+| [release/](../release/), [Formula/](../Formula/) | Scripts for the list of parts and the Homebrew formula, and the formula |
 | [vendor/](../vendor/) | Vendored TLS package, patch and update script |
 
 ## How the pieces fit together
@@ -41,4 +43,4 @@ Run the [full checks](../CONTRIBUTING.md#local-checks) before submitting code. T
 
 ## Documentation maintenance
 
-When the CLI changes, check [the option reference](cli.md) against both the usage text and argument parser in [src/main.blood](../src/main.blood). Keep the [README comparison](../README.md#benchmark) consistent with the [full results](benchmarks.md), including the version, workload and units.
+When the CLI changes, check [the option reference](cli.md) against the flag table in [src/core/help.blood](../src/core/help.blood). The end-to-end tests compare that table with the argument parser. Keep the [README comparison](../README.md#benchmark) consistent with the [full results](benchmarks.md), including the version, workload and units.

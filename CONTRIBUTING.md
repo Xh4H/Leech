@@ -28,7 +28,7 @@ Address any new lint findings in the project code. Ignore findings in the genera
 
 - Start with the [repository layout](docs/development.md#repository-layout). Keep Blood sources and unit tests under `src/`, which shares one namespace and must be free of symlinks.
 - Cover pure logic in [the unit suite](src/leech_tests.blood). Add a local [end-to-end case](tests/e2e.py) for changes to user-visible behaviour. Include malformed input when changing a parser.
-- Keep the CLI help, [option reference](docs/cli.md) and README in sync. For documentation changes, check the links and preview the Markdown.
+- Keep the CLI help, [option reference](docs/cli.md), README and [JSON schema](schema/v1.json) in sync. For documentation changes, check the links and preview the Markdown.
 - For changes to the engine, HTTP or transport code, compare against the previous build using the [macOS benchmark](docs/benchmarks.md#reproducing-the-local-tests). Report medians and confirm the request and result counts agree.
 - Follow the [TLS update instructions](docs/development.md#the-tls-copy) for vendored changes. Edit the patch and regenerate the copy together.
 
