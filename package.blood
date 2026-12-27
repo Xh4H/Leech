@@ -1,6 +1,6 @@
 Package {
     name: "leech"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "leech.main"
     // Blood refuses to load a folder with a symlink in it, and AGENTS.md is one.
     src: "src"
