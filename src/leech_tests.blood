@@ -36,6 +36,7 @@ priv fn keep_all() -> Filter {
 priv fn replies(wire: str, step: u64, is_head: bool) -> (Vec<Response>, Fed) {
     let done: Vec<Response> = []
     let r = Response {}
+    let last_head = LastHead.new()
     let rx = std.bytes.Bytes.new()
     let kept = std.bytes.Bytes.new()
     let all: [u8] = wire
@@ -47,7 +48,7 @@ priv fn replies(wire: str, step: u64, is_head: bool) -> (Vec<Response>, Fed) {
         sent = to
         let at: u64 = 0
         loop {
-            let (fed, next) = r.feed(rx, at, keep_all(), is_head, mut kept)
+            let (fed, next) = r.feed(rx, at, keep_all(), is_head, mut last_head, mut kept)
             at = next
             last = fed
             if !(fed is .Done) { break }
@@ -191,6 +192,7 @@ test "calibration filters the most specific thing misses share" {
 /// Whether `wire` is a hit for `word` when it arrives in pieces of `step` bytes.
 priv fn is_hit(wire: str, word: str, step: u64, f: Filter) -> bool {
     let r = Response {}
+    let last_head = LastHead.new()
     let kept = std.bytes.Bytes.new()
     let rx = std.bytes.Bytes.new()
     let all: [u8] = wire
@@ -199,7 +201,7 @@ priv fn is_hit(wire: str, word: str, step: u64, f: Filter) -> bool {
         let to = std.num.min(sent + step, all.len())
         rx.push_bytes(all[sent..to])
         sent = to
-        let (_, at) = r.feed(rx, 0, f, false, mut kept)
+        let (_, at) = r.feed(rx, 0, f, false, mut last_head, mut kept)
         rx.consume(at)
     }
     f.keeps(r, kept, word_is(word))
@@ -211,6 +213,25 @@ priv fn by_pattern(matching: str, dropping: str) -> Filter fails { regex.Refused
     if !matching.is_empty() { m.pattern = .Some(Pattern.compile(matching, ["FUZZ"])?) } else { m.codes = Vec.filled(1000, true) }
     if !dropping.is_empty() { d.pattern = .Some(Pattern.compile(dropping, ["FUZZ"])?) }
     Filter.new(move m, move d, Peek {})
+}
+
+test "a head like the last one reads the same, and one that differs is read afresh" {
+    let plain = "HTTP/1.1 404 No\r\nContent-Length: 3\r\n\r\na b"
+    let longer = "HTTP/1.1 404 No\r\nContent-Length: 3\r\nX: y\r\n\r\na b"
+    let other = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\na\nb "
+    let chunked = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\na \r\n0\r\n\r\n"
+    let early = "HTTP/1.1 100 Continue\r\n\r\n"
+    let wire = "$plain$plain$longer$plain$other$other$early$chunked$early$chunked$plain"
+    for step in 1..wire.len() + 1 {
+        let (got, last) = replies(wire, step, false)
+        assert last == .Done && got.len() == 9
+        assert got.map({ r => r.status }) == [404, 404, 404, 404, 200, 200, 200, 200, 404]
+        assert got.map({ r => r.size }) == [3, 3, 3, 3, 4, 4, 2, 2, 3]
+        assert got.map({ r => r.words }) == [2, 2, 2, 2, 2, 2, 2, 2, 2]
+        assert got.map({ r => r.lines }) == [1, 1, 1, 1, 2, 2, 1, 1, 1]
+    }
+    let (_, broken) = replies("${plain}HTTP/1.1 404 No\r\nContent-Length: x\r\n\r\na b", 7, false)
+    assert broken == .Bad
 }
 
 test "patterns see headers and body however the reply is split" {
@@ -419,7 +440,8 @@ priv fn unpacked(coding: str, body: [u8]) -> (Response, str) {
     let r = Response {}
     let kept = std.bytes.Bytes.new()
     let f = Filter { keep: .All, ..keep_all() }
-    let (fed, _) = r.feed(rx, 0, f, false, mut kept)
+    let last_head = LastHead.new()
+    let (fed, _) = r.feed(rx, 0, f, false, mut last_head, mut kept)
     assert fed == .Done
     let u = Unpacker.new()
     let again = r

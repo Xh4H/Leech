@@ -173,14 +173,15 @@ pub fn Template.place(t: Template, v: Values) -> Place {
 
 /// Appends `text`, percent-encoded where a request line cannot carry the byte.
 pub fn put_encoded(text: [u8], mut out: std.bytes.Bytes) {
-    for c in text {
-        if is_url_byte(c) {
-            out.push_byte(c)
-        } else {
-            out.push_byte('%')
-            out.push_hex(c.to_u64(), 2, .Upper)
-        }
+    let from: u64 = 0
+    for at in 0..text.len() {
+        if is_url_byte(text[at]) { continue }
+        out.push_bytes(text[from..at])
+        out.push_byte('%')
+        out.push_hex(text[at].to_u64(), 2, .Upper)
+        from = at + 1
     }
+    out.push_bytes(text[from..text.len()])
 }
 
 /// True for a byte a request target can carry as it is. `%` stays, so encoded words pass through.

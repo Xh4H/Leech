@@ -37,6 +37,18 @@ pub enum Fed {
     Bad
 }
 
+/// The last status line and headers read, and what they came to. A server answers most words with
+/// the same ones, and comparing them is much cheaper than reading them again.
+pub struct LastHead {
+    text: std.bytes.Bytes
+    reply: Response
+}
+
+pub fn LastHead.new() -> LastHead { LastHead { text: std.bytes.Bytes.new(), reply: Response {} } }
+
+/// Longer ones are read afresh each time.
+priv const MAX_LAST: u64 = 4096
+
 pub const HEAD_END: [u8; 4] = b"\r\n\r\n"
 pub const MAX_HEAD: u64 = 65536
 
@@ -170,18 +182,28 @@ priv fn keep_headers(d: [u8], from: u64, to: u64, mut kept: std.bytes.Bytes) {
 
 /// Feeds `d[at..]` to the response. Returns the verdict and the offset of the first unread byte.
 /// A status that cannot be a hit is only measured: its words and lines are not counted and nothing
-/// goes to `kept`.
-pub fn Response.feed(mut r: Response, d: [u8], start: u64, f: Filter, is_head: bool, mut kept: std.bytes.Bytes) -> (Fed, u64) {
+/// goes to `kept`. `last` has to come from replies to the same kind of request, as `is_head` says.
+pub fn Response.feed(mut r: Response, d: [u8], start: u64, f: Filter, is_head: bool, mut last: LastHead, mut kept: std.bytes.Bytes) -> (Fed, u64) {
     let n = d.len()
     let at = start
     loop {
         match r.phase {
             .Head => {
-                let end = std.bytes.find(d, at, n, HEAD_END)
-                if end == n {
-                    return (if n - at > MAX_HEAD { .Bad } else { .More }, at)
+                let end = at + last.text.len() - std.num.min(last.text.len(), 4)
+                if last.text.len() > 0 && std.bytes.starts_with(d[at..n], last.text.view_of()) {
+                    r = last.reply
+                } else {
+                    end = std.bytes.find(d, at, n, HEAD_END)
+                    if end == n {
+                        return (if n - at > MAX_HEAD { .Bad } else { .More }, at)
+                    }
+                    if !r.read_head(d, at, end, is_head) { return (.Bad, at) }
+                    if end - at <= MAX_LAST {
+                        last.text.clear()
+                        last.text.push_bytes(d[at..end + 4])
+                        last.reply = r
+                    }
                 }
-                if !r.read_head(d, at, end, is_head) { return (.Bad, at) }
                 let head = at
                 at = end + 4
                 if (r.status >= 200 || r.status == 101) && f.peek[r.status] {

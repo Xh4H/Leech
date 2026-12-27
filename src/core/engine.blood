@@ -215,6 +215,7 @@ pub linear struct Worker {
     failing_told: u64 = 0
     answered: bool = false
     unpacker: Unpacker
+    last_head: LastHead
 }
 
 @derive(Copy)
@@ -554,10 +555,9 @@ priv fn Worker.redirected(mut w: Worker, i: u64, word: Word, r: Response, job: J
     true
 }
 
-/// Books the finished reply to the oldest word on slot `i`.
+/// Books the finished reply to word `q` on slot `i`. The caller takes the word off the queue.
 priv fn Worker.complete(mut w: Worker, i: u64, q: u64, job: Job, list: [u8]) {
     let word = w.slots[i].queue[q]
-    w.slots[i].queue.remove(q) ?? word
     let r = w.slots[i].reply
     w.slots[i].reply = Response {}
     w.slots[i].served += 1
@@ -686,6 +686,7 @@ priv fn put_counts(r: Response, ns: u64, mut out: std.bytes.Bytes) {
 priv fn Worker.on_end(mut w: Worker, i: u64, clean: bool, job: Job, list: [u8]) needs { std.sys.Net } {
     if clean && w.slots[i].reply.phase == .UntilClose {
         w.complete(i, 0, job, list)
+        w.slots[i].queue.drop_front(1)
         w.hang_up(i, false)
     } else {
         // A server may close a kept-alive connection between replies: no one's fault. With HTTP/2 it
@@ -744,24 +745,25 @@ priv fn Worker.receive(mut w: Worker, i: u64, job: Job, list: [u8], client: Opti
         return
     }
     let at: u64 = 0
-    while w.slots[i].queue.len() > 0 {
-        let (fed, next) = w.slots[i].reply.feed(w.slots[i].rx, at, job.filter, job.template.is_head, mut w.slots[i].kept)
+    // Answered words leave the queue together, since each removal moves all that follow.
+    let answered: u64 = 0
+    let bad = false
+    let closes = false
+    while answered < w.slots[i].queue.len() && !closes {
+        let (fed, next) = w.slots[i].reply.feed(w.slots[i].rx, at, job.filter, job.template.is_head, mut w.last_head, mut w.slots[i].kept)
         at = next
-        match fed {
-            .More => break,
-            .Bad => {
-                w.hang_up(i, true)
-                return
-            },
-            .Done => {
-                let closes = w.slots[i].reply.closes
-                w.complete(i, 0, job, list)
-                if closes {
-                    w.hang_up(i, false)
-                    return
-                }
-            },
+        if fed != .Done {
+            bad = fed == .Bad
+            break
         }
+        closes = w.slots[i].reply.closes
+        w.complete(i, answered, job, list)
+        answered += 1
+    }
+    w.slots[i].queue.drop_front(answered)
+    if bad || closes {
+        w.hang_up(i, bad)
+        return
     }
     if at == w.slots[i].rx.len() { w.slots[i].rx.clear() } else { w.slots[i].rx.consume(at) }
     if w.slots[i].queue.len() == 0 && w.slots[i].rx.len() > 0 {
@@ -805,7 +807,9 @@ priv fn Worker.hear(mut w: Worker, i: u64, job: Job, list: [u8]) -> bool {
                 w.slots[i].reply = w.slots[i].mux.streams[k].reply
                 w.slots[i].kept = std.mem.replace(mut w.slots[i].mux.streams[k].kept, std.bytes.Bytes.new())
                 w.slots[i].mux.end(k)
+                let word = w.slots[i].queue[k]
                 w.complete(i, k, job, list)
+                let _ = w.slots[i].queue.remove(k) ?? word
             },
             .Refused(k) => {
                 w.slots[i].mux.end(k)
@@ -935,6 +939,7 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
         stats: Stats {},
         told: Stats {},
         unpacker: Unpacker.new(),
+        last_head: LastHead.new(),
     }
     let s = k
     while s < job.seeds.len() {
@@ -1018,7 +1023,7 @@ pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mu
 }
 
 priv fn Worker.finish(move w: Worker, broke: bool) -> Report {
-    let Worker { files: _, tunnels, stats, hits, dirs, away, unpacker: _, failing: _, failing_told: _, answered: _, hops: _, spare: _, told: _, next_at: _, name: _, slots: _, open: _, claim: _, drained: _, retries: _, poll: _, now: _, redial_at: _, out: _ } = w
+    let Worker { files: _, tunnels, stats, hits, dirs, away, unpacker: _, last_head: _, failing: _, failing_told: _, answered: _, hops: _, spare: _, told: _, next_at: _, name: _, slots: _, open: _, claim: _, drained: _, retries: _, poll: _, now: _, redial_at: _, out: _ } = w
     Vec.drain_with(move tunnels) { move t => t.end() }
     Report { stats, hits, dirs, away, broke }
 }
