@@ -1,0 +1,51 @@
+diff -ru a/tls/package.blood b/tls/package.blood
+--- a/tls/package.blood	2026-12-27 11:23:06
++++ b/tls/package.blood	2026-12-27 11:23:23
+@@ -8,10 +8,4 @@
+ Package {
+     name: "tls"
+     caps: [.Fs]
+-    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+-    test_deps: [Dep { name: "verify" }]
+-    batches: [
+-        Batch { name: "tls", include: ["pkg/tls/*.blood"], exclude: ["pkg/tls/*_tests.blood"] }
+-        Batch { name: "tests", marks: [.Test, .Leaf], include: ["pkg/tls/*_tests.blood"] }
+-    ]
+ }
+diff -ru a/tls/trust.blood b/tls/trust.blood
+--- a/tls/trust.blood	2026-12-27 11:23:06
++++ b/tls/trust.blood	2026-12-27 11:23:23
+@@ -60,6 +60,10 @@
+ /// A store that trusts nothing.
+ pub fn TrustStore.new() -> TrustStore { TrustStore { anchors: [], skipped: 0, digest: TRUST_EMPTY_DIGEST, denied: [], fp: TRUST_EMPTY_DIGEST } }
+ 
++/// leech: a store that accepts any certificate for any name at any time. The server must still
++/// prove it holds the certificate's key, but nothing says who it is.
++pub fn TrustStore.unchecked() -> TrustStore { TrustStore { unchecked: true, ..TrustStore.new() } }
++
+ pub fn TrustStore.len(t: TrustStore) -> u64 { t.anchors.len() }
+ 
+ /// How many `CERTIFICATE` blocks `TrustStore.from_pem` skipped because `Cert.parse_anchor`
+diff -ru a/tls/types.blood b/tls/types.blood
+--- a/tls/types.blood	2026-12-27 11:23:06
++++ b/tls/types.blood	2026-12-27 11:23:23
+@@ -980,7 +980,7 @@
+ /// strict DER `Certificate` outer-envelope TLV framing holds, exact bytes when that framing fails)
+ /// that the OS distrusts (refused anywhere on a path), and the fingerprint folding both. A plain
+ /// value: tests hand the verifier their own, so nothing that verifies needs a service.
+-pub struct TrustStore { priv anchors: Vec<TrustAnchor>, priv skipped: u64 = 0, priv digest: [u8; 32], priv denied: Vec<[u8; 32]> = [], priv fp: [u8; 32] }
++pub struct TrustStore { priv anchors: Vec<TrustAnchor>, priv skipped: u64 = 0, priv digest: [u8; 32], priv denied: Vec<[u8; 32]> = [], priv fp: [u8; 32], priv unchecked: bool = false }
+ 
+ /// What a finished handshake proved.
+ @derive(Eq, Show)
+diff -ru a/tls/x509/verify.blood b/tls/x509/verify.blood
+--- a/tls/x509/verify.blood	2026-12-27 11:23:06
++++ b/tls/x509/verify.blood	2026-12-27 11:23:23
+@@ -435,6 +435,7 @@
+     }
+     let when: i64 = x509_seconds(now)
+     let leaf_der: [u8] = span_bytes(src, certs[0])
++    if roots.unchecked { return Verified { leaf: Cert.parse(leaf_der)?, chain_len: 1 } }
+     if roots.is_denied(leaf_der) { fail CertRejected { fault: CertError.UnknownIssuer, depth: 0 } }
+     let leaf: Cert = Cert.parse(leaf_der)?
+     if x509_leaf_fault(leaf, when) is .Some(fault) { fail CertRejected { fault, depth: 0 } }

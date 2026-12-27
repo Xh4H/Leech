@@ -1,0 +1,579 @@
+namespace leech
+
+priv fn request_for(url: str, method: str, headers: Vec<str>, body: str) -> Template fails { BadRequest } {
+    let s = Spec { url: url.clone(), method: method.clone(), headers: headers.clone(), body: body.clone() }
+    s.compile(["FUZZ"], .None)?
+}
+
+/// One list over all of `text`.
+priv fn reading_of(text: [u8], exts: Vec<str>, skip_comments: bool) -> Reading {
+    let l = List { key: "FUZZ", from: 0, to: text.len(), exts: exts.clone(), marks: [] }
+    l.index(text, skip_comments)
+    Reading.new([l], skip_comments, .Clusterbomb) ?? Reading { lists: [], skip_comments: false, lockstep: false, rows: 0 }
+}
+
+/// The values for a request where FUZZ is `word`.
+priv fn word_is(word: str) -> Values {
+    let v = Values.new(reading_of(word, [], false))
+    Word { at: 0, len: word.len() }.spell(word, reading_of(word, [], false), mut v)
+    v
+}
+
+priv fn rendered(url: str, headers: Vec<str>, body: str, word: str) -> str fails { BadRequest, std.Malformed } {
+    let t = request_for(url, if body.is_empty() { "GET" } else { "POST" }, headers, body)?
+    let out = std.bytes.Bytes.new()
+    t.render(word_is(word), mut out)
+    out.to_str()?
+}
+
+priv fn keep_all() -> Filter {
+    let all = Tests.new()
+    all.codes = Vec.filled(1000, true)
+    Filter.new(move all, Tests.new(), Peek {})
+}
+
+/// Feeds `wire` in pieces of `step` bytes, the way a socket might deliver it.
+priv fn replies(wire: str, step: u64, is_head: bool) -> (Vec<Response>, Fed) {
+    let done: Vec<Response> = []
+    let r = Response {}
+    let rx = std.bytes.Bytes.new()
+    let kept = std.bytes.Bytes.new()
+    let all: [u8] = wire
+    let sent: u64 = 0
+    let last: Fed = .More
+    while sent < all.len() {
+        let to = std.num.min(sent + step, all.len())
+        rx.push_bytes(all[sent..to])
+        sent = to
+        let at: u64 = 0
+        loop {
+            let (fed, next) = r.feed(rx, at, keep_all(), is_head, mut kept)
+            at = next
+            last = fed
+            if !(fed is .Done) { break }
+            done.push(r)
+            r = Response {}
+            if at == rx.len() { break }
+            continue
+        }
+        if last is .Bad { break }
+        rx.consume(at)
+    }
+    if r.phase == .UntilClose { done.push(r) }
+    (done, last)
+}
+
+test "FUZZ fills the path and unsafe bytes are encoded" {
+    let got = rendered("http://h:81/a/FUZZ?q=FUZZ#frag", [], "", "x y%2f")?
+    assert got == "GET /a/x%20y%2f?q=x%20y%2f HTTP/1.1\r\nHost: h:81\r\nUser-Agent: leech/0.1\r\n\r\n"
+}
+
+test "a query with no path still gets a slash" {
+    assert rendered("http://h?FUZZ", [], "", "a")?.starts_with("GET /?a HTTP/1.1\r\n")
+}
+
+test "https picks its own default port" {
+    let plain = request_for("http://h/FUZZ", "GET", [], "")?
+    let secure = request_for("https://h/FUZZ", "GET", [], "")?
+    let custom = request_for("https://h:8443/FUZZ", "GET", [], "")?
+    assert plain.port == 80 && !plain.secure
+    assert secure.port == 443 && secure.secure
+    assert custom.port == 8443
+}
+
+test "the content length follows the word" {
+    let got = rendered("http://h/", ["Host: FUZZ.h", "User-Agent: t"], "u=FUZZ&v=FUZZ", "abcdef")?
+    assert got == "POST / HTTP/1.1\r\nHost: abcdef.h\r\nUser-Agent: t\r\nContent-Length: 17\r\n\r\nu=abcdef&v=abcdef"
+}
+
+test "requests without FUZZ and header injection are refused" {
+    assert (try request_for("http://h/", "GET", [], "")).is_err()
+    assert (try request_for("http://h/FUZZ", "GET", ["A: b\r\nC: d"], "")).is_err()
+    assert (try request_for("ftp://h/FUZZ", "GET", [], "")).is_err()
+}
+
+test "pipelined replies parse the same however they are split" {
+    let wire = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\na b\nc d\ne fHTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n4;x=1\r\na b \r\nA\r\n0123456\n89\r\n0\r\nX: y\r\n\r\nHTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+    for step in 1..wire.len() + 1 {
+        let (got, last) = replies(wire, step, false)
+        assert last is .Done
+        assert got.len() == 3
+        assert got[0].status == 200 && got[0].size == 11 && got[0].words == 4 && got[0].lines == 3
+        assert got[1].status == 404 && got[1].size == 14 && got[1].words == 3 && got[1].lines == 2
+        assert got[2].status == 204 && got[2].size == 0 && got[2].closes
+    }
+}
+
+test "a reply with no length runs until the connection ends" {
+    let (got, last) = replies("HTTP/1.0 200 OK\r\n\r\nhello", 7, false)
+    assert last is .More
+    assert got.len() == 1 && got[0].size == 5 && got[0].closes
+}
+
+test "a HEAD reply has no body whatever its length says" {
+    let (got, _) = replies("HTTP/1.1 200 OK\r\nContent-Length: 99\r\n\r\n", 500, true)
+    assert got.len() == 1 && got[0].size == 0
+}
+
+test "malformed replies are refused" {
+    for wire in ["SSH-2.0-OpenSSH_9.9\r\n\r\n", "HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"] {
+        let (_, last) = replies(wire, 500, false)
+        assert last is .Bad
+    }
+}
+
+test "every word is claimed once, in any mix of workers" {
+    let list = std.bytes.Bytes.new()
+    for i in 0..5000 {
+        list.push_u64(i)
+        list.push_str(if i % 3 == 0 { "\r\n" } else { "\n" })
+    }
+    list.push_str("5000")
+    let cursor = std.sync.Atomic.new(0u64)
+    let how = reading_of(list, [], false)
+    let claims: Vec<Claim> = [Claim {}, Claim {}, Claim {}]
+    let seen: Vec<bool> = Vec.filled(5001, false)
+    // Workers only stop once each has found the list empty, one after another.
+    let empty: u64 = 0
+    let turn: u64 = 0
+    while empty < 3 {
+        let k = turn % 3
+        turn += 1
+        if claims[k].next(list, cursor, how) is .Some(w) {
+            let n = std.num.parse_u64(list.to_str_range(w.at, w.at + w.len)?)?
+            assert !seen[n]
+            seen[n] = true
+            empty = 0
+        } else {
+            empty += 1
+        }
+    }
+    assert !seen.contains(false)
+}
+
+priv fn spelled(list: str, exts: Vec<str>, skip_comments: bool) -> str fails { std.Malformed } {
+    let how = reading_of(list, exts, skip_comments)
+    let cursor = std.sync.Atomic.new(0u64)
+    let c = Claim {}
+    let one = Values.new(how)
+    let all = std.bytes.Bytes.new()
+    while c.next(list, cursor, how) is .Some(w) {
+        w.spell(list, how, mut one)
+        all.push_bytes(one.get(0))
+        all.push_byte('|')
+    }
+    all.to_str()?
+}
+
+test "each word is followed by its extensions" {
+    assert spelled("a\nb\r\n", [".php", "~"], false)? == "a|a.php|a~|b|b.php|b~|"
+}
+
+test "comments are cut the way ffuf cuts them" {
+    let list = "# head\n  # indented\na\nb # note\nc#d\n\n#e"
+    assert spelled(list, [], true)? == "a|b|c#d||"
+    assert spelled(list, [], false)? == "# head|  # indented|a|b # note|c#d||#e|"
+    assert spelled("# x\na\n", [".b"], true)? == "a|a.b|"
+}
+
+test "calibration filters the most specific thing misses share" {
+    let a = Response { status: 200, size: 10, words: 3, lines: 2 }
+    let f = keep_all()
+    assert f.learn([a, a]) == "size 10"
+    assert !f.keeps(a, b"", word_is(""))
+    assert f.learn([a, a]) == ""
+    assert f.learn([Response { size: 11, ..a }, Response { size: 12, ..a }]) == "words 3"
+    let lines = Response { size: 20, words: 8, ..a }
+    assert f.learn([lines, Response { size: 21, words: 9, ..a }]) == "lines 2"
+    assert f.learn([]) == ""
+}
+
+/// Whether `wire` is a hit for `word` when it arrives in pieces of `step` bytes.
+priv fn is_hit(wire: str, word: str, step: u64, f: Filter) -> bool {
+    let r = Response {}
+    let kept = std.bytes.Bytes.new()
+    let rx = std.bytes.Bytes.new()
+    let all: [u8] = wire
+    let sent: u64 = 0
+    while sent < all.len() {
+        let to = std.num.min(sent + step, all.len())
+        rx.push_bytes(all[sent..to])
+        sent = to
+        let (_, at) = r.feed(rx, 0, f, false, mut kept)
+        rx.consume(at)
+    }
+    f.keeps(r, kept, word_is(word))
+}
+
+priv fn by_pattern(matching: str, dropping: str) -> Filter fails { regex.Refused } {
+    let m = Tests.new()
+    let d = Tests.new()
+    if !matching.is_empty() { m.pattern = .Some(Pattern.compile(matching, ["FUZZ"])?) } else { m.codes = Vec.filled(1000, true) }
+    if !dropping.is_empty() { d.pattern = .Some(Pattern.compile(dropping, ["FUZZ"])?) }
+    Filter.new(move m, move d, Peek {})
+}
+
+test "patterns see headers and body however the reply is split" {
+    let wire = "HTTP/1.1 200 OK\r\nx-poWered-by:  PHP/8\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nsec\r\n6\r\nret (a\r\n0\r\n\r\n"
+    for step in 1..wire.len() + 1 {
+        assert is_hit(wire, "w", step, by_pattern("secret", "")?)
+        assert is_hit(wire, "w", step, by_pattern("(?i)X-POWERED-BY: php", "")?)
+        assert is_hit(wire, "w", step, by_pattern("X-Powered-By: PHP/[0-9]\r\n", "")?)
+        assert !is_hit(wire, "w", step, by_pattern("absent", "")?)
+        assert !is_hit(wire, "w", step, by_pattern("", "secret")?)
+        assert !is_hit(wire, "w", step, by_pattern("secret", "PHP")?)
+        assert is_hit(wire, "(a", step, by_pattern("ret FUZZ$", "")?)
+        assert !is_hit(wire, "(b", step, by_pattern("ret FUZZ$", "")?)
+    }
+}
+
+test "any matcher is enough and any filter drops" {
+    let m = Tests.new()
+    m.codes[200] = true
+    m.sizes = [Range { low: 5, high: 9 }]
+    let d = Tests.new()
+    d.codes[500] = true
+    d.words = [Range { low: 3, high: 3 }]
+    let f = Filter.new(move m, move d, Peek {})
+    assert f.keeps(Response { status: 200, size: 1 }, b"", word_is(""))
+    assert f.keeps(Response { status: 404, size: 5 }, b"", word_is(""))
+    assert f.keeps(Response { status: 404, size: 9 }, b"", word_is(""))
+    assert !f.keeps(Response { status: 404, size: 10 }, b"", word_is(""))
+    assert !f.keeps(Response { status: 500, size: 5 }, b"", word_is(""))
+    assert !f.keeps(Response { status: 200, size: 5, words: 3 }, b"", word_is(""))
+}
+
+test "durations read the way Go prints them" {
+    let out = std.bytes.Bytes.new()
+    for ns in [0u64, 999u64, 1500u64, 12_034_000u64, 2_000_000_000u64, 1_000_000_001u64] {
+        put_duration(ns, mut out)
+        out.push_byte(' ')
+    }
+    assert out.to_str()? == "0ns 999ns 1.5µs 12.034ms 2s 1.000000001s "
+}
+
+test "the request total counts words and extensions" {
+    let two = [".a", ".b"]
+    assert reading_of("x\ny", two.to_vec(), false).total() == 6 && reading_of("x\ny\n", two.to_vec(), false).total() == 6 && reading_of("", two.to_vec(), false).total() == 0
+    assert reading_of("#c\nx\n\ny # n", [], true).total() == 3
+}
+
+/// `scheme host port target` for where `to` leads from http://h.test/a/b?q=1.
+priv fn led(to: str) -> str fails { BadRequest } {
+    let here = request_for("http://H.test/a/FUZZ?q=1", "GET", [], "")?.place(word_is("b"))
+    let .Some((p, absolute)) = here.resolve(to) else { return "none" }
+    "${if absolute { "abs" } else { "rel" }} ${if p.origin.secure { "https" } else { "http" }} ${p.origin.authority()} ${p.target}"
+}
+
+test "locations resolve against the request" {
+    assert led("/x")? == "rel http h.test /x"
+    assert led("c")? == "rel http h.test /a/c"
+    assert led("?z")? == "rel http h.test /a/b?z"
+    assert led("../../../x/./y/..#frag")? == "rel http h.test /x/"
+    assert led("/p?u=../q r")? == "rel http h.test /p?u=../q%20r"
+    assert led("//Other:81")? == "abs http other:81 /"
+    assert led("HTTPS://user:pw@o.test:443?x")? == "abs https o.test /?x"
+    assert led("http://o.test:80/a//b/")? == "abs http o.test /a//b/"
+    for bad in ["", "mailto:a@b", "http://", "http://h:0/", "http://h:99999999999999999999/", "http://[::1]/", "http://a b/"] { assert led(bad)? == "none" }
+}
+
+test "only the same path plus a slash is a directory" {
+    let here = request_for("http://h/FUZZ", "GET", [], "")?.place(word_is("a b"))
+    for (to, want) in [("/a%20b/", true), ("http://h/a b/", true), ("a%20b/?x", true), ("/a%20b", false), ("/a%20b/c/", false), ("/", false), ("https://h/a%20b/", false), ("http://o/a%20b/", false)] {
+        let .Some((p, _)) = here.resolve(to) else { fail BadRequest { why: to.clone() } }
+        assert p.is_dir_of(here) == want
+    }
+}
+
+priv fn text(h: Hop, t: Template) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    h.render(t, word_is("w"), mut out)
+    out.to_str()?
+}
+
+priv fn moved(t: Template, to: str) -> Place fails { BadRequest } {
+    let .Some((p, _)) = t.place(word_is("w")).resolve(to) else { fail BadRequest { why: to.clone() } }
+    p
+}
+
+test "redirected requests change method, host and secrets as ffuf's do" {
+    let t = request_for("http://h.test/FUZZ", "POST", ["Host: v.FUZZ", "Cookie: c", "authorization: s", "Content-Type: t", "X: FUZZ"], "d=FUZZ")?
+    let near = moved(t, "/n")?
+    let kept = Hop.after(.None, t, 307, near.clone(), false)
+    assert text(kept, t)? == "POST /n HTTP/1.1\r\nHost: v.w\r\nCookie: c\r\nauthorization: s\r\nContent-Type: t\r\nX: w\r\nUser-Agent: leech/0.1\r\nContent-Length: 3\r\n\r\nd=w"
+    let plain = Hop.after(.None, t, 302, near.clone(), false)
+    assert text(plain, t)? == "GET /n HTTP/1.1\r\nHost: v.w\r\nCookie: c\r\nauthorization: s\r\nX: w\r\nUser-Agent: leech/0.1\r\n\r\n"
+    let sub = moved(t, "http://a.h.test/s")?
+    assert !Hop.after(.None, t, 302, sub.clone(), true).bare
+    let far = moved(t, "http://evilh.test/f")?
+    let away = Hop.after(.None, t, 308, far.clone(), true)
+    assert text(away, t)? == "POST /f HTTP/1.1\r\nContent-Type: t\r\nX: w\r\nHost: evilh.test\r\nUser-Agent: leech/0.1\r\nContent-Length: 3\r\n\r\nd=w"
+    // Coming back does not bring the secrets back.
+    let back = Hop.after(.Some(away), t, 307, near, true)
+    assert back.bare && back.count == 2 && !back.given_host && !back.bodiless
+}
+
+test "and needs every test that was given" {
+    let m = Tests.new()
+    m.every = true
+    m.codes[200] = true
+    m.pattern = .Some(Pattern.compile("yes", ["FUZZ"])?)
+    let d = Tests.new()
+    d.every = true
+    d.codes[200] = true
+    d.sizes = [Range { low: 5, high: 5 }]
+    let f = Filter.new(move m, move d, Peek {})
+    assert f.keeps(Response { status: 200, size: 4 }, b"yes", word_is(""))
+    assert !f.keeps(Response { status: 200, size: 5 }, b"yes", word_is(""))
+    assert !f.keeps(Response { status: 200, size: 4 }, b"no", word_is(""))
+    assert !f.keeps(Response { status: 404, size: 4 }, b"yes", word_is(""))
+}
+
+/// Runs lists `a`, `b` and `c` together and writes out every request in the order of its position.
+priv fn combined(a: str, b: str, c: str, mode: Mode) -> str fails { std.Malformed } {
+    let text = "$a$b$c"
+    let lists: Vec<List> = [
+        List { key: "FUZZ", from: 0, to: a.len(), exts: ["+"], marks: [] },
+        List { key: "B", from: a.len(), to: a.len() + b.len(), exts: [], marks: [] },
+        List { key: "BC", from: a.len() + b.len(), to: text.len(), exts: [], marks: [] },
+    ]
+    for k in 0..3 { lists[k].index(text, false) }
+    let how = Reading.new(move lists, false, mode) ?? Reading { lists: [], skip_comments: false, lockstep: false, rows: 0 }
+    let cursor = std.sync.Atomic.new(0u64)
+    let v = Values.new(how)
+    let got: Vec<(u64, str)> = []
+    let claim = Claim {}
+    while claim.next(text, cursor, how) is .Some(w) {
+        w.spell(text, how, mut v)
+        let out = std.bytes.Bytes.new()
+        put_values("FUZZ-BC-B ", v, .Raw, mut out)
+        got.push((how.position(w, text), out.to_str()?))
+    }
+    assert got.len() == how.total()
+    got.sort_by_key({ g => g.0 })
+    let all = ""
+    for k in 0..got.len() {
+        assert got[k].0 == k + 1
+        all = "$all${got[k].1}"
+    }
+    all
+}
+
+test "clusterbomb tries every combination, the first list fastest" {
+    assert combined("a\n", "1\n2\n", "x\ny\n", .Clusterbomb)? == "a-x-1 a+-x-1 a-x-2 a+-x-2 a-y-1 a+-y-1 a-y-2 a+-y-2 "
+    assert combined("a\n", "", "x\n", .Clusterbomb)? == ""
+}
+
+test "pitchfork goes line by line and starts short lists over" {
+    assert combined("a\nb\n", "1\n2\n3\n", "x\n", .Pitchfork)? == "a-x-1 a+-x-2 b-x-3 b+-x-1 "
+}
+
+test "words are found by number across index strides" {
+    let text = std.bytes.Bytes.new()
+    for k in 0..1000u64 {
+        if k % 7 == 0 { text.push_str("# c\n") }
+        text.push_str("w$k\n")
+    }
+    let text = text.to_str()?
+    let how = reading_of(text, [".x"], true)
+    let cursor = std.sync.Atomic.new(0u64)
+    let claim = Claim {}
+    let n: u64 = 0
+    while claim.next(text, cursor, how) is .Some(w) {
+        n += 1
+        assert how.position(w, text) == n
+    }
+    assert n == 2000 && how.total() == 2000
+}
+
+test "a saved request is read with its headers" {
+    let raw = "POST /a?b=FUZZ HTTP/2\r\nHost: h.test\r\nContent-Length: 99\r\nAccept-Encoding: gzip\r\nCookie: a=b: c\r\nConnection: close\r\n\r\nx=1\r\n\r\ny\r\n"
+    let s = Spec.from_raw(raw, "https")?
+    assert s.url == "https://h.test/a?b=FUZZ" && s.method == "POST" && s.body == "x=1\r\n\r\ny"
+    assert std.text.join(s.headers, "|") == "Host: h.test|Accept-Encoding: gzip|Cookie: a=b: c|Connection: keep-alive"
+    let full = Spec.from_raw("GET http://o.test:81/x HTTP/1.1\nHost: h\n\n", "https")?
+    assert full.url == "http://o.test:81/x" && full.headers.is_empty() && full.body.is_empty() && full.host() == "o.test:81"
+    for bad in ["", "GET /\nHost: h\n\n", "GET / HTTP/1.1\nA: b\n\n"] { assert (try Spec.from_raw(bad, "https")).is_err() }
+}
+
+test "sniper mode takes the marked positions in turn" {
+    let s = Spec { url: "http://h/§a§?q=§b§", method: "GET", headers: ["X: §c§", "Y: d"], body: "e=§f§" }
+    let all = ""
+    for one in s.spread()? { all = "$all${one.url} ${std.text.join(one.headers, ",")} ${one.body}\n" }
+    assert all == "http://h/FUZZ?q=b X: c,Y: d e=f\nhttp://h/a?q=FUZZ X: c,Y: d e=f\nhttp://h/a?q=b X: c,Y: d e=FUZZ\nhttp://h/a?q=b X: FUZZ,Y: d e=f\n"
+    assert (try Spec { url: "http://h/§a", method: "GET", headers: [], body: "" }.spread()).is_err()
+    assert (try Spec { url: "http://h/a", method: "GET", headers: [], body: "" }.spread()).is_err()
+}
+
+test "a saved chunked body is joined" {
+    let raw = "POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: chunked\r\n\r\n3\r\na=F\r\n4;x=1\r\nUZZ!\r\n0\r\n\r\n"
+    let s = Spec.from_raw(raw, "http")?
+    assert s.body == "a=FUZZ!" && s.headers.len() == 1
+}
+
+/// Feeds one compressed reply through the parser and unpacks it.
+priv fn unpacked(coding: str, body: [u8]) -> (Response, str) {
+    let rx = std.bytes.Bytes.new()
+    rx.push_str("HTTP/1.1 200 OK\r\nContent-Encoding: $coding\r\nContent-Length: ${body.len()}\r\n\r\n")
+    rx.push_bytes(body)
+    let r = Response {}
+    let kept = std.bytes.Bytes.new()
+    let f = Filter { keep: .All, ..keep_all() }
+    let (fed, _) = r.feed(rx, 0, f, false, mut kept)
+    assert fed == .Done
+    let u = Unpacker.new()
+    let again = r
+    let same = kept.clone()
+    r.unpack(f, mut kept, mut u)
+    again.unpack(f, mut same, mut u)
+    assert again.size == r.size && again.words == r.words && same.view_of() == kept.view_of()
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(kept.view_range(r.head, kept.len()))
+    (r, text.into_str_lossy())
+}
+
+test "compressed replies are measured by what they stand for" {
+    let page = "<!DOCTYPE html><html><head><title>The secret of time</title></head><body>\nImportant information about the government, development and information.\n</body></html>\n"
+    let packed: Vec<u8> = Vec.filled(400, 0)
+    let n = std.enc.base64_decode_into("H6EAgBypU587XipQoRVIWbn4QE0O2H9Pv8WBRHArsCB39HrcRkakOrEaEWtM96tAAO4JaNRNIPags2dwE5HEQ5UC", .Standard, mut packed)?
+    for (coding, body) in [
+        ("br", packed[0..n].to_vec()),
+        ("GZIP", std.compress.gzip.compress(page)),
+        ("deflate", std.compress.deflate.deflate_zlib(page)),
+        ("deflate", std.compress.deflate.deflate(page)),
+        ("identity", std.bytes.of_str(page)),
+    ] {
+        let (r, kept) = unpacked(coding, body)
+        assert r.size == page.len() && r.words == 12 && r.lines == 4
+        assert kept == page
+    }
+    // Damaged or unknown, it counts as it came.
+    for (coding, body) in [("br", [1u8, 32, 10]), ("gzip", [31u8, 139, 32]), ("zstd", [32u8, 32, 10]), ("magic", [32u8, 10, 7])] {
+        let (r, _) = unpacked(coding, body)
+        assert r.size == 3 && r.words >= 2
+    }
+}
+
+test "proxy addresses are read" {
+    let p = Proxy.parse("http://us%40er:p:w@Proxy.test:8080/")?
+    assert p.kind == .Http && p.host == "Proxy.test" && p.port == 8080 && p.user == "us@er" && p.password == "p:w"
+    assert p.login() == "Proxy-Authorization: Basic dXNAZXI6cDp3\r\n"
+    let s = Proxy.parse("socks5://127.0.0.1")?
+    assert s.kind == .Socks && s.port == 1080 && s.login() == ""
+    for bad in ["127.0.0.1:8080", "https://h:1", "http://", "ftp://h", "http://h:0", "http://h:x"] { assert (try Proxy.parse(bad)).is_err() }
+}
+
+/// Plays a proxy's answers, byte by byte, and returns everything that was said to it in hex.
+priv fn talked(url: str, host: str, answers: [u8]) -> str fails { BadRequest } {
+    let p = Proxy.parse(url)?
+    let to = Origin { secure: true, host: host.clone(), port: 443 }
+    let ask: Ask = .Start
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let k: u64 = 0
+    loop {
+        match p.step(to, mut ask, mut rx, mut tx) {
+            .Up => break,
+            .Refused(why) => return why,
+            .More => {},
+        }
+        if k == answers.len() { return "more" }
+        rx.push_byte(answers[k])
+        k += 1
+    }
+    let hex = std.bytes.Bytes.new()
+    for c in tx.view_of() { hex.push_hex(c.to_u64(), 2, .Lower) }
+    "${hex.into_str_lossy()} ${rx.len()} ${answers.len() - k}"
+}
+
+test "the way through a SOCKS proxy" {
+    assert talked("socks5://h", "a.b", [5, 0, 5, 0, 0, 1, 1, 2, 3, 4, 0, 80])? == "0501000501000303612e6201bb 0 0"
+    assert talked("socks5://u:pw@h", "1.2.3.4", [5, 2, 1, 0, 5, 0, 0, 3, 1, 65, 0, 80])? == "05020002010175027077050100010102030401bb 0 0"
+    assert talked("socks5://h", "a", [5, 255])?.contains("login")
+    assert talked("socks5://u:p@h", "a", [5, 2, 1, 1])?.contains("rejected")
+    assert talked("socks5://h", "a", [5, 0, 5, 5, 0, 1, 0])?.contains("cannot reach")
+    assert talked("socks5://h", "a", b"HTTP")?.contains("not a SOCKS5")
+}
+
+test "the way through an HTTP proxy" {
+    assert talked("http://h", "a", b"HTTP/1.1 200 Go\r\nX: y\r\n\r\n")?.ends_with("0d0a0d0a 0 0")
+    assert talked("http://h", "a", b"HTTP/1.1 407 No\r\n\r\n")?.contains("login")
+    assert talked("http://h", "a", b"HTTP/1.1 502 No\r\n\r\n")?.contains("status 502")
+}
+
+test "requests for an HTTP proxy name the whole URL" {
+    let s = Spec { url: "http://h.test:81/FUZZ", method: "GET", headers: [], body: "" }
+    let out = std.bytes.Bytes.new()
+    s.compile(["FUZZ"], .Some("L: 1\r\n"))?.render(word_is("w"), mut out)
+    assert out.to_str()? == "GET http://h.test:81/w HTTP/1.1\r\nL: 1\r\nHost: h.test:81\r\nUser-Agent: leech/0.1\r\n\r\n"
+}
+
+priv fn judged(recent: u64, forbidden: u64, failing: u64) -> Halt {
+    let b = Board { live: false, total: 0, began: 0, stop_forbidden: true, stop_failing: 80, recent: recent, forbidden: forbidden, failing: failing }
+    b.judge(0)
+    b.halt
+}
+
+test "the scan stops itself when it is blocked or the target is gone" {
+    assert judged(50, 50, 79) == .No && judged(51, 51, 0) == .Forbidden && judged(100, 95, 0) == .No && judged(10, 0, 80) == .Failing
+    // A block that sets in after many good replies.
+    let b = Board { live: false, total: 0, began: 0, stop_forbidden: true, recent: 100_000 }
+    let late: u64 = 0
+    while b.halt == .No {
+        b.recent += 32
+        b.forbidden += 32
+        late += 32
+        b.judge(0)
+    }
+    assert late > 1000 && late < 8000
+}
+
+test "the scan stops itself when it is too fast or out of time" {
+    for (busy, now, want) in [(20u64, 99u64, Halt.No), (21, 99, .Busy), (0, 100, .Time)] {
+        let b = Board { live: false, total: 0, began: 0, stop_busy: true, recent: 100, busy: busy, until: 100 }
+        b.judge(now)
+        assert b.halt == want
+    }
+}
+
+test "the TLS 1.2 key derivation gives the published values" {
+    // The P_SHA256 test vector that is circulated for RFC 5246 §5.
+    let secret: [u8; 16] = [0x9b, 0xbe, 0x43, 0x6b, 0xa9, 0x40, 0xf0, 0x17, 0xb1, 0x76, 0x52, 0x84, 0x9a, 0x71, 0xdb, 0x35]
+    let seed: [u8; 16] = [0xa0, 0xba, 0x9f, 0x93, 0x6c, 0xda, 0x31, 0x18, 0x27, 0xa6, 0xf7, 0x96, 0xff, 0xd5, 0x19, 0x8c]
+    let want: [u8; 16] = [0xe3, 0xf2, 0x29, 0xba, 0x72, 0x7b, 0xe1, 0x7b, 0x8d, 0x12, 0x26, 0x20, 0x55, 0x7c, 0xd4, 0x53]
+    let got = prf(false, secret, "test label", seed, 100)
+    assert got.len() == 100 && got.view_range(0, 16) == want
+}
+
+priv fn unhex(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_hex_decoded(s) ?? 0
+    out
+}
+
+test "HPACK reads the examples of RFC 7541" {
+    // Appendix C.6: three replies on one connection, Huffman-coded, with a table of 256 bytes.
+    let h = Hpack { most: 256, ..Hpack.new() }
+    let f = Filter.new(Tests { codes: Vec.filled(1000, true), ..Tests.new() }, Tests.new(), Peek { hits: true })
+    let same = "Cache-Control: private\r\nDate: Mon, 21 Oct 2013 20:13:21 GMT\r\nLocation: https://www.example.com\r\n".lower()
+    for (block, status, want) in [
+        ("488264025885aec3771a4b6196d07abe941054d444a8200595040b8166e082a62d1bff6e919d29ad171863c78f0b97c8e9ae82ae43d3", 302u64, same.clone()),
+        ("4883640effc1c0bf", 307, same.clone()),
+        ("88c16196d07abe941054d444a8200595040b8166e084a62d1bffc05a839bd9ab77ad94e7821dd7f2e6c7b335dfdfcd5b3960d5af27087f3672c1ab270fb5291f9587316065c003ed4ee5b1063d5007", 200, "cache-control: private\r\ndate: mon, 21 oct 2013 20:13:22 gmt\r\nlocation: https://www.example.com\r\ncontent-encoding: gzip\r\nset-cookie: foo=asdjkhqkbzxoqweopiuaxqweoiu; max-age=3600; version=1\r\n"),
+    ] {
+        let text = std.bytes.Bytes.new()
+        assert h.decode(unhex(block).view_of(), f, mut text) is .Some(got) && got == status
+        assert text.into_str_lossy().lower() == want
+    }
+    assert h.size == 215
+}
+
+test "damaged HPACK is refused" {
+    let f = Filter.new(Tests.new(), Tests.new(), Peek { hits: true })
+    // Field 0, a field nobody sent, text that ends early, an endless number, Huffman padding with zeros and of a whole byte, an oversized table.
+    for block in ["80", "be", "4005", "ffffffffffffff", "0001618100", "00016181ff", "3fe2ff03"] {
+        let h = Hpack.new()
+        let text = std.bytes.Bytes.new()
+        assert h.decode(unhex(block).view_of(), f, mut text) is .None
+    }
+}

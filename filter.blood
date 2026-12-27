@@ -1,0 +1,156 @@
+namespace leech
+
+@derive(Copy)
+pub struct Range {
+    low: u64
+    high: u64
+}
+
+/// A regular expression over a reply's headers and body.
+pub struct Pattern {
+    text: str
+    compiled: regex.Matcher
+    /// The text holds a keyword, so it is compiled again for every reply.
+    per_word: bool
+}
+
+/// One side of the filter. A reply meets it when any single test does, or with `every` when all
+/// that were given do, as in ffuf.
+pub struct Tests {
+    every: bool = false
+    /// Indexed by status code, 0 to 999.
+    codes: Vec<bool>
+    sizes: Vec<Range>
+    words: Vec<Range>
+    lines: Vec<Range>
+    pattern: Option<Pattern>
+}
+
+/// How much of a reply that may be a hit is kept until it is complete.
+@derive(Copy, Eq)
+pub enum Keep {
+    Nothing
+    Head
+    All
+}
+
+/// Which replies count as hits, in ffuf's terms.
+pub struct Filter {
+    matching: Tests
+    dropping: Tests
+    /// Statuses that can still be a hit. Other replies are read past and not examined.
+    open: Vec<bool>
+    keep: Keep
+    /// Statuses whose headers are kept: possible hits if anything needs them, and redirects if
+    /// `chasing`.
+    peek: Vec<bool>
+    chasing: bool
+}
+
+/// The most body bytes a pattern sees, as in ffuf.
+pub const MAX_KEPT: u64 = 5_242_880
+
+pub fn Tests.new() -> Tests {
+    Tests { codes: Vec.filled(1000, false), sizes: [], words: [], lines: [], pattern: .None }
+}
+
+priv fn holds(ranges: Vec<Range>, n: u64) -> bool {
+    for r in ranges { if n >= r.low && n <= r.high { return true } }
+    false
+}
+
+pub fn Pattern.compile(text: str, keys: Vec<str>) -> Pattern fails { regex.Refused } {
+    Pattern { text: text.clone(), compiled: regex.Matcher.compile(text, regex.CompileOptions {})?, per_word: has_key(text, keys) }
+}
+
+priv fn Pattern.finds(p: Pattern, kept: [u8], v: Values) -> bool {
+    if !p.per_word { return regex.is_match_bytes(p.compiled, kept) }
+    let text = std.bytes.Bytes.new()
+    put_values(p.text, v, .Pattern, mut text)
+    try {
+        regex.is_match_bytes(regex.Matcher.compile(text.into_str_lossy(), regex.CompileOptions {})?, kept)
+    } catch { regex.Refused { .. } => false }
+}
+
+priv fn Tests.count_met(t: Tests, r: Response) -> bool {
+    holds(t.sizes, r.size) || holds(t.words, r.words) || holds(t.lines, r.lines)
+}
+
+priv fn Tests.met(t: Tests, r: Response, kept: [u8], v: Values) -> bool {
+    if !t.every {
+        if t.codes[r.status] || t.count_met(r) { return true }
+        return if t.pattern is .Some(p) { p.finds(kept, v) } else { false }
+    }
+    let coded = t.has_codes()
+    if coded && !t.codes[r.status] { return false }
+    if !t.sizes.is_empty() && !holds(t.sizes, r.size) { return false }
+    if !t.words.is_empty() && !holds(t.words, r.words) { return false }
+    if !t.lines.is_empty() && !holds(t.lines, r.lines) { return false }
+    if t.pattern is .Some(p) { return p.finds(kept, v) }
+    coded || t.has_counts()
+}
+
+priv fn Tests.has_codes(t: Tests) -> bool { t.codes.contains(true) }
+
+priv fn Tests.has_counts(t: Tests) -> bool { !t.sizes.is_empty() || !t.words.is_empty() || !t.lines.is_empty() }
+
+/// What is kept even if no pattern needs it.
+@derive(Copy)
+pub struct Peek {
+    /// Possible hits, for the output file.
+    hits: bool = false
+    /// The bodies of possible hits too, for -od.
+    bodies: bool = false
+    redirects: bool = false
+}
+
+pub fn Filter.new(move matching: Tests, move dropping: Tests, also: Peek) -> Filter {
+    let keep: Keep = if matching.pattern is .Some(_) || dropping.pattern is .Some(_) || also.bodies { .All } else if also.hits { .Head } else { .Nothing }
+    let f = Filter { matching: move matching, dropping: move dropping, open: [], keep: keep, peek: [], chasing: also.redirects }
+    f.settle()
+    f
+}
+
+/// Works out which statuses still matter, once the tests are known.
+priv fn Filter.settle(mut f: Filter) {
+    let m = f.matching.has_counts() || f.matching.pattern is .Some(_)
+    let d = f.dropping.has_counts() || f.dropping.pattern is .Some(_)
+    let any_code = f.matching.every && !f.matching.has_codes()
+    let open: Vec<bool> = []
+    let peek: Vec<bool> = []
+    for c in 0..1000 {
+        let possible = f.matching.codes[c] || any_code || (m && !f.matching.every)
+        let dropped = f.dropping.codes[c] && !(d && f.dropping.every)
+        open.push(possible && !dropped)
+        peek.push((f.keep != .Nothing && open[c]) || (f.chasing && c >= 300 && c < 400))
+    }
+    f.open = move open
+    f.peek = move peek
+}
+
+/// Whether the finished reply `r` to `v` is a hit. `kept` is what `Response.feed` kept of it.
+pub fn Filter.keeps(f: Filter, r: Response, kept: [u8], v: Values) -> bool {
+    f.open[r.status] && f.matching.met(r, kept, v) && !f.dropping.met(r, kept, v)
+}
+
+/// Filters out what the hits of one calibration group have in common: their size, else their words,
+/// else their lines. Returns what it filtered, or nothing when the group is empty, already filtered
+/// or has nothing in common.
+pub fn Filter.learn(mut f: Filter, group: Vec<Response>) -> str {
+    if group.is_empty() || f.dropping.count_met(group[0]) { return "" }
+    let first = group[0]
+    let learned = if group.all({ r => r.size == first.size }) {
+        f.dropping.sizes.push(Range { low: first.size, high: first.size })
+        "size ${first.size}"
+    } else if group.all({ r => r.words == first.words }) {
+        f.dropping.words.push(Range { low: first.words, high: first.words })
+        "words ${first.words}"
+    } else if group.all({ r => r.lines == first.lines }) {
+        f.dropping.lines.push(Range { low: first.lines, high: first.lines })
+        "lines ${first.lines}"
+    } else {
+        ""
+    }
+    f.settle()
+    learned
+}

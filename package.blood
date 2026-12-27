@@ -1,0 +1,8 @@
+Package {
+    name: "leech"
+    version: "0.1.0"
+    entry: "leech.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    ffi: Ffi {}
+    deps: [Dep { name: "tls", caps: [.Fs] }, Dep { name: "regex", source: .Blood }, Dep { name: "brotli", source: .Blood }]
+}

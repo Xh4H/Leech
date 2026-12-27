@@ -1,0 +1,248 @@
+namespace leech
+
+/// Where the parser stands inside one response.
+@derive(Copy, Eq)
+pub enum Phase {
+    Head
+    Fixed { left: u64 }
+    ChunkSize
+    Chunk { left: u64 }
+    /// The line break after a chunk's data.
+    ChunkEnd
+    Trailer
+    /// No length was given: the body ends with the connection.
+    UntilClose
+}
+
+/// One response as it streams in. The body is counted, and stored only when a pattern needs it.
+@derive(Copy)
+pub struct Response {
+    phase: Phase = .Head
+    status: u64 = 0
+    size: u64 = 0
+    words: u64 = 1
+    lines: u64 = 1
+    /// The connection cannot carry another response.
+    closes: bool = false
+    /// How many of the kept bytes are headers. The body follows them.
+    head: u64 = 0
+    /// A compressed body goes to `kept` and is measured by `Response.unpack`.
+    coding: Coding = .Plain
+}
+
+@derive(Copy, Eq)
+pub enum Fed {
+    More
+    Done
+    Bad
+}
+
+pub const HEAD_END: [u8; 4] = b"\r\n\r\n"
+pub const MAX_HEAD: u64 = 65536
+
+priv fn digits(d: [u8], from: u64, to: u64) -> Option<u64> {
+    let at = from
+    while at < to && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+    let stop = to
+    while stop > at && (d[stop - 1] == ' ' || d[stop - 1] == '\t') { stop -= 1 }
+    if at == stop || stop - at > 18 {
+        return .None
+    }
+    let n: u64 = 0
+    while at < stop {
+        let c = d[at]
+        if c < '0' || c > '9' { return .None }
+        n = n * 10 + (c - '0').to_u64()
+        at += 1
+    }
+    .Some(n)
+}
+
+/// The value of a hex digit, or 16 for anything else.
+@inline
+pub fn hex_digit(c: u8) -> u8 {
+    let low = c | 32
+    if c >= '0' && c <= '9' { c - '0' } else if low >= 'a' && low <= 'f' { low - 'a' + 10 } else { 16 }
+}
+
+/// True when the comma-separated value `d[from..to]` holds `token`.
+priv fn has_token(d: [u8], from: u64, to: u64, token: str) -> bool {
+    let n = token.len()
+    let at = from
+    while at + n <= to {
+        if std.bytes.eq_ignore_ascii_case(d, at, at + n, token) { return true }
+        at += 1
+    }
+    false
+}
+
+/// Reads the status line and headers in `d[at..end]` and picks the body's phase.
+priv fn Response.read_head(mut r: Response, d: [u8], at: u64, end: u64, is_head: bool) -> bool {
+    if end - at < 12 || !std.bytes.starts_with(d[at..end], b"HTTP/1.") || d[at + 8] != ' ' {
+        return false
+    }
+    let .Some(status) = digits(d, at + 9, at + 12) else { return false }
+    r.status = status
+    // After a 101 the connection speaks another protocol.
+    r.closes = d[at + 7] == '0' || status == 101
+    let length: Option<u64> = .None
+    let chunked = false
+    let line = std.bytes.find_byte(d, at, end, '\n') + 1
+    while line < end {
+        let stop = std.bytes.find_byte(d, line, end, '\r')
+        let c = d[line] | 32
+        if c == 'c' || c == 't' {
+            let colon = std.bytes.find_byte(d, line, stop, ':')
+            let n = colon - line
+            if colon == stop {
+                return false
+            } else if n == 14 && std.bytes.eq_ignore_ascii_case(d, line, colon, "content-length") {
+                length = digits(d, colon + 1, stop)
+                if length is .None { return false }
+            } else if n == 17 && std.bytes.eq_ignore_ascii_case(d, line, colon, "transfer-encoding") {
+                chunked = has_token(d, colon + 1, stop, "chunked")
+            } else if n == 16 && std.bytes.eq_ignore_ascii_case(d, line, colon, "content-encoding") {
+                r.coding = Coding.of(d[colon + 1..stop])
+            } else if n == 10 && std.bytes.eq_ignore_ascii_case(d, line, colon, "connection") {
+                if has_token(d, colon + 1, stop, "close") {
+                    r.closes = true
+                } else if has_token(d, colon + 1, stop, "keep-alive") {
+                    r.closes = status == 101
+                }
+            }
+        }
+        line = stop + 2
+    }
+    r.phase = if is_head || status == 101 || status == 204 || status == 304 {
+        .Fixed(0)
+    } else if chunked {
+        .ChunkSize
+    } else if length is .Some(n) {
+        .Fixed(n)
+    } else {
+        r.closes = true
+        .UntilClose
+    }
+    true
+}
+
+@inline
+pub fn Response.count(mut r: Response, body: [u8], f: Filter, mut kept: std.bytes.Bytes) {
+    r.size += body.len()
+    if f.open[r.status] {
+        if r.coding == .Plain {
+            r.words += std.bytes.count_byte(body, ' ')
+            r.lines += std.bytes.count_byte(body, '\n')
+        }
+        if f.keep == .All || r.coding != .Plain { kept.push_bytes(body[0..std.num.min(body.len(), r.head + MAX_KEPT - std.num.min(kept.len(), r.head + MAX_KEPT))]) }
+    }
+}
+
+/// Keeps the header lines `d[from..to]` as `Name: value`, with the names spelled as ffuf shows them.
+/// Starts a reply whose status and header lines came some other way.
+pub fn Response.begin(mut r: Response, status: u64, lines: [u8], f: Filter, mut kept: std.bytes.Bytes) {
+    r.status = status
+    if f.open[status] { r.coding = Coding.of(header_value(lines, "Content-Encoding")) }
+    if f.peek[status] {
+        keep_headers(lines, 0, lines.len(), mut kept)
+        r.head = kept.len()
+    }
+}
+
+priv fn keep_headers(d: [u8], from: u64, to: u64, mut kept: std.bytes.Bytes) {
+    let line = from
+    while line < to {
+        let stop = std.bytes.find_byte(d, line, to, '\r')
+        let colon = std.bytes.find_byte(d, line, stop, ':')
+        let upper = true
+        for c in d[line..colon] {
+            kept.push_byte(if upper && c >= 'a' && c <= 'z' { c - 32 } else if !upper && c >= 'A' && c <= 'Z' { c + 32 } else { c })
+            upper = c == '-'
+        }
+        let at = std.num.min(colon + 1, stop)
+        while at < stop && (d[at] == ' ' || d[at] == '\t') { at += 1 }
+        kept.push_str(": ")
+        kept.push_bytes(d[at..stop])
+        kept.push_str("\r\n")
+        line = stop + 2
+    }
+}
+
+/// Feeds `d[at..]` to the response. Returns the verdict and the offset of the first unread byte.
+/// A status that cannot be a hit is only measured: its words and lines are not counted and nothing
+/// goes to `kept`.
+pub fn Response.feed(mut r: Response, d: [u8], start: u64, f: Filter, is_head: bool, mut kept: std.bytes.Bytes) -> (Fed, u64) {
+    let n = d.len()
+    let at = start
+    loop {
+        match r.phase {
+            .Head => {
+                let end = std.bytes.find(d, at, n, HEAD_END)
+                if end == n {
+                    return (if n - at > MAX_HEAD { .Bad } else { .More }, at)
+                }
+                if !r.read_head(d, at, end, is_head) { return (.Bad, at) }
+                let head = at
+                at = end + 4
+                if (r.status >= 200 || r.status == 101) && f.peek[r.status] {
+                    keep_headers(d, std.bytes.find_byte(d, head, end, '\n') + 1, end, mut kept)
+                    r.head = kept.len()
+                }
+                if r.status < 200 && r.status != 101 {
+                    if r.status < 100 { return (.Bad, at) }
+                    r = Response {}
+                }
+            },
+            .Fixed(left) => {
+                let take = std.num.min(left, n - at)
+                r.count(d[at..at + take], f, mut kept)
+                at += take
+                r.phase = .Fixed(left - take)
+                return (if left == take { .Done } else { .More }, at)
+            },
+            .UntilClose => {
+                r.count(d[at..n], f, mut kept)
+                return (.More, n)
+            },
+            .ChunkSize => {
+                let nl = std.bytes.find_byte(d, at, n, '\n')
+                if nl == n { return (if n - at > 4096 { .Bad } else { .More }, at) }
+                let size: u64 = 0
+                let i = at
+                while i < nl {
+                    let v = hex_digit(d[i])
+                    if v == 16 { break }
+                    size = size * 16 + v.to_u64()
+                    i += 1
+                    if i - at > 15 { return (.Bad, at) }
+                }
+                if i == at { return (.Bad, at) }
+                at = nl + 1
+                r.phase = if size == 0 { .Trailer } else { .Chunk(size) }
+            },
+            .Chunk(left) => {
+                let take = std.num.min(left, n - at)
+                r.count(d[at..at + take], f, mut kept)
+                at += take
+                if take < left {
+                    r.phase = .Chunk(left - take)
+                    return (.More, at)
+                }
+                r.phase = .ChunkEnd
+            },
+            .ChunkEnd => {
+                if n - at < 2 { return (.More, at) }
+                if d[at] != '\r' || d[at + 1] != '\n' { return (.Bad, at) }
+                at += 2
+                r.phase = .ChunkSize
+            },
+            .Trailer => {
+                let nl = std.bytes.find_byte(d, at, n, '\n')
+                if nl == n { return (if n - at > MAX_HEAD { .Bad } else { .More }, at) }
+                let blank = nl == at || (nl == at + 1 && d[at] == '\r')
+                at = nl + 1
+                if blank { return (.Done, at) }
+            },
+        }
+    }
+}

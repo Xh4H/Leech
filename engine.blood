@@ -1,0 +1,1024 @@
+namespace leech
+
+/// Everything the workers share. Nothing in it changes but the atomics.
+pub struct Job {
+    template: Template
+    /// The server to talk to, which redirects can make another one than the template's.
+    origin: Origin
+    filter: Filter
+    way: Way
+    proxy: Option<Proxy>
+    /// Connections per worker.
+    conns: u64
+    /// Requests in flight on one connection. Above 1 this is HTTP pipelining, or HTTP/2.
+    depth: u64
+    /// The two as the user set them, before `Job.aim`.
+    most_conns: u64
+    most_depth: u64
+    timeout_ns: u64
+    silent: bool
+    verbose: bool
+    colours: bool
+    /// For -od: where every hit gets a file, if `keep_files`.
+    keep_files: bool
+    dir: str
+    /// The least time between two requests of one worker, or 0 for no limit.
+    gap_ns: u64
+    reading: Reading
+    /// Follow redirects.
+    follow: bool
+    /// Which replies are reported as directories to scan next.
+    recursion: Recursion
+    /// Redirected words to start with, shared out among the workers.
+    seeds: Vec<Away>
+    /// Words to send once more, shared out like `seeds`.
+    again: Vec<Word>
+    /// Calibrating or replaying: matching replies are collected and not printed.
+    probing: bool = false
+    /// Collect the hits in `Report.hits`.
+    saving: bool
+    /// The progress line is on, so hits have to clear it first.
+    live: bool
+    /// The board has a reason to stop to look out for, so it hears of replies sooner.
+    wary: bool
+    /// Turns readable on Ctrl-C, or -1.
+    stop_fd: i32
+    /// Set once, when the user wants to stop or the board decides to.
+    stop: std.sync.Atomic<bool>
+    cursor: std.sync.Atomic<u64>
+}
+
+@derive(Copy, Eq)
+pub enum Recursion {
+    Off
+    /// Words that redirect to themselves plus a slash.
+    Directories
+    /// Every hit.
+    Greedy
+}
+
+@derive(Copy)
+pub struct Stats {
+    replies: u64 = 0
+    hits: u64 = 0
+    failed: u64 = 0
+    /// Replies with status 403.
+    forbidden: u64 = 0
+    /// Replies with status 429.
+    busy: u64 = 0
+}
+
+pub struct Report {
+    stats: Stats
+    hits: Vec<Hit>
+    dirs: Vec<Word>
+    /// Redirects to other servers, still to follow.
+    away: Vec<Away>
+    /// The worker gave up before the wordlist was spent.
+    broke: bool
+}
+
+pub fn Report.new() -> Report { Report { stats: Stats {}, hits: [], dirs: [], away: [], broke: false } }
+
+pub fn Report.add(mut all: Report, move r: Report) {
+    let Report { stats, hits, dirs, away, broke } = r
+    all.stats.replies += stats.replies
+    all.stats.hits += stats.hits
+    all.stats.failed += stats.failed
+    all.hits.append_move(move hits)
+    all.dirs.append_move(move dirs)
+    all.away.append_move(move away)
+    all.broke = all.broke || broke
+}
+
+/// How often a word is sent before it counts as failed.
+const MAX_TRIES: u64 = 3
+const RECV_MAX: u64 = 65536
+/// How long a worker waits before it dials again after a refused connection.
+const REDIAL_NS: u64 = 100_000_000
+const TICK_NS: u64 = 250_000_000
+/// How far a rate-limited worker may catch up after waking late.
+const BURST_NS: u64 = 50_000_000
+
+/// Marks the event for `Job.stop_fd`.
+const STOP: std.sys.Token = std.sys.Token { raw: 0xFFFF_FFFF_FFFF }
+
+/// One connection slot. `queue` holds the words sent and not answered yet, oldest first.
+pub struct Slot {
+    fd: i32 = -1
+    /// Bumped on close, so an event for an earlier connection is recognised as stale.
+    epoch: u64 = 0
+    dialing: bool = false
+    wants_write: bool = false
+    /// Not `Done` while a proxy still has to open the way to the target.
+    ask: Ask = .Done
+    tx: std.bytes.Bytes
+    sent: u64 = 0
+    rx: std.bytes.Bytes
+    /// Requests that wait for a proxy or for encryption, and records not decrypted yet.
+    plain: std.bytes.Bytes
+    wire: std.bytes.Bytes
+    reply: Response
+    /// The part of `reply` the filter or the output file needs.
+    kept: std.bytes.Bytes
+    /// Used with HTTP/2, where every word in the queue has a reply of its own.
+    mux: Mux
+    queue: Vec<Word>
+    served: u64 = 0
+    deadline: u64 = 0
+}
+
+/// Where a slot's TLS stands. Plain HTTP stays at `Off`.
+pub linear enum Tunnel {
+    Off
+    Shaking { hs: tls.TlsHandshake }
+    Up { session: tls.Session }
+    /// TLS 1.2, during and after its handshake.
+    Old { tls: Tls12 }
+}
+
+/// How to connect to an origin.
+@derive(Copy)
+pub struct Way {
+    addr: std.sys.SocketAddr
+    /// It has nothing newer than TLS 1.2.
+    old_tls: bool = false
+    /// It speaks HTTP/2.
+    h2: bool = false
+}
+
+/// How many requests share an HTTP/2 connection.
+const SHARE: u64 = 32
+
+/// Sets the job up for an origin. HTTP/2 needs few connections for the same number of requests at
+/// a time.
+pub fn Job.aim(mut job: Job, way: Way) {
+    job.way = way
+    let all = job.most_conns * job.most_depth
+    job.conns = if way.h2 { (all + SHARE - 1) / SHARE } else { job.most_conns }
+    job.depth = all / job.conns
+}
+
+/// What a worker needs to start TLS connections.
+pub linear struct Caller {
+    client: tls.Client
+    name: tls.ServerName
+    roots: std.sync.Shared<tls.TrustStore>
+    protocols: Vec<str>
+}
+
+pub fn Caller.end(move c: Caller) {
+    let Caller { client, roots, .. } = c
+    client.close()
+    std.sync.Shared.release(move roots)
+}
+
+priv fn Tunnel.end(move t: Tunnel) {
+    match move t {
+        .Off => {},
+        .Shaking(hs) => { let _ = hs.abort() },
+        .Up(session) => session.abort(),
+        .Old(_) => {},
+    }
+}
+
+pub linear struct Worker {
+    slots: Vec<Slot>
+    /// The TLS state of each slot. It is linear, so it lives outside `Slot`.
+    tunnels: Vec<Tunnel>
+    open: u64 = 0
+    claim: Claim
+    drained: bool = false
+    retries: Vec<Word>
+    poll: std.sys.Poller
+    now: u64 = 0
+    redial_at: u64 = 0
+    /// When the rate limit allows the next request.
+    next_at: u64 = 0
+    /// The values of the word at hand.
+    name: Values
+    hits: Vec<Hit>
+    dirs: Vec<Word>
+    away: Vec<Away>
+    /// Where redirected words are headed, and which entries are free again.
+    hops: Vec<Hop>
+    spare: Vec<u64>
+    out: std.bytes.Bytes
+    /// Names and contents of files to write to `Job.dir`.
+    files: Vec<(str, Vec<u8>)>
+    stats: Stats
+    /// The part of `stats` already on the board.
+    told: Stats
+    /// Tries that failed since the last reply, how many of them the board knows of, and whether a
+    /// reply came in since it last heard.
+    failing: u64 = 0
+    failing_told: u64 = 0
+    answered: bool = false
+    unpacker: Unpacker
+}
+
+@derive(Copy)
+priv enum Io {
+    Moved { n: u64 }
+    Blocked
+    Failed
+}
+
+priv fn io_error(code: i32) -> Io {
+    if code == std.os.EAGAIN || code == std.os.EINTR { .Blocked } else { .Failed }
+}
+
+// The descriptors are non-blocking, so these skip the blocking-mode checks `std.sys.Net` makes.
+priv fn send_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Io needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let r: Io = try { .Moved(std.os.send(f, tx.view_range(from, tx.len()))?) } catch { std.os.Errno { code } => io_error(code) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn recv_some(fd: i32, mut rx: std.bytes.Bytes) -> Io needs { std.os.Libc } {
+    let f = std.os.from_raw(fd)
+    let r: Io = try { .Moved(rx.read_from_fd_upto(f, RECV_MAX)?) } catch { std.os.Errno { code } => io_error(code) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn Worker.has_work(w: Worker) -> bool { !w.drained || w.retries.len() > 0 }
+
+priv fn Worker.may_send(w: Worker, job: Job) -> bool { job.gap_ns == 0 || w.now >= w.next_at }
+
+/// The next word to send, or `.None` when none is left or the rate limit says to wait.
+priv fn Worker.next_word(mut w: Worker, job: Job, list: [u8]) -> Option<Word> {
+    if !w.may_send(job) { return .None }
+    let word = w.pick(job, list)
+    if job.gap_ns > 0 && word is .Some(_) {
+        w.next_at = std.num.max(w.next_at, w.now - BURST_NS) + job.gap_ns
+    }
+    word
+}
+
+priv fn Worker.pick(mut w: Worker, job: Job, list: [u8]) -> Option<Word> {
+    let n = w.retries.len()
+    if n > 0 {
+        let word = w.retries[n - 1]
+        w.retries.truncate(n - 1)
+        return .Some(word)
+    }
+    let next = w.claim.next(list, job.cursor, job.reading)
+    w.drained = next is .None
+    next
+}
+
+/// Whether connections to `job.origin` go through a tunnel.
+priv fn Job.tunnels(job: Job) -> bool { if job.proxy is .Some(p) { p.tunnels(job.origin) } else { false } }
+
+/// Tops slot `i` up to `job.depth` words. Returns false when it has nothing left to wait for.
+priv fn Worker.fill(mut w: Worker, i: u64, job: Job, list: [u8]) -> bool {
+    let held = job.origin.secure || w.slots[i].ask != .Done
+    while w.slots[i].queue.len() < job.depth && (!job.way.h2 || w.slots[i].mux.open()) {
+        let .Some(word) = w.next_word(job, list) else { break }
+        word.spell(list, job.reading, mut w.name)
+        if job.way.h2 {
+            let text = std.bytes.Bytes.new()
+            if word.hop > 0 { w.hops[word.hop - 1].render(job.template, w.name, mut text) } else { job.template.render(w.name, mut text) }
+            w.slots[i].mux.ask(text.view_of(), mut w.slots[i].plain)
+        } else if word.hop > 0 {
+            let hop = w.hops[word.hop - 1].clone()
+            if held { hop.render(job.template, w.name, mut w.slots[i].plain) } else { hop.render(job.template, w.name, mut w.slots[i].tx) }
+        } else if held {
+            job.template.render(w.name, mut w.slots[i].plain)
+        } else {
+            job.template.render(w.name, mut w.slots[i].tx)
+        }
+        w.slots[i].queue.push(word)
+    }
+    w.slots[i].queue.len() > 0
+}
+
+/// Gives a word another try, or counts it as failed.
+priv fn Worker.requeue(mut w: Worker, word: Word, blame: bool) {
+    if blame { w.failing += 1 }
+    let tries = if blame { word.tries + 1 } else { word.tries }
+    if tries >= MAX_TRIES {
+        w.stats.failed += 1
+    } else {
+        w.retries.push(Word { tries: tries, sent_at: 0, ..word })
+    }
+}
+
+/// Closes slot `i` and hands its unanswered words back. Only the oldest one can be at fault.
+priv fn Worker.hang_up(mut w: Worker, i: u64, blame: bool) needs { std.sys.Net } {
+    for q in 0..w.slots[i].queue.len() {
+        let word = w.slots[i].queue[q]
+        w.requeue(word, blame && q == 0)
+    }
+    if w.slots[i].fd >= 0 {
+        std.sys.Net.close_quiet(std.os.from_raw(w.slots[i].fd))
+        w.open -= 1
+    }
+    w.put(i, .Off)
+    let old = std.mem.replace(mut w.slots[i], Slot.new())
+    w.slots[i].epoch = old.epoch + 1
+}
+
+pub fn Slot.new() -> Slot {
+    Slot { tx: std.bytes.Bytes.new(), rx: std.bytes.Bytes.new(), plain: std.bytes.Bytes.new(), wire: std.bytes.Bytes.new(), reply: Response {}, kept: std.bytes.Bytes.new(), mux: Mux.new(), queue: [] }
+}
+
+priv fn Worker.watch(mut w: Worker, i: u64, write: bool, first: bool) -> bool needs { std.sys.Poll } {
+    let read = std.sys.Interest.of(.Readable)
+    let interest = if write { read.with(.Writable) } else { read }
+    let token = std.sys.Token { raw: (w.slots[i].epoch << 24) | i }
+    w.slots[i].wants_write = write
+    try {
+        if first {
+            std.sys.Poll.register(mut w.poll, w.slots[i].fd, token, interest)?
+        } else {
+            std.sys.Poll.modify(mut w.poll, w.slots[i].fd, token, interest)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// Dials slot `i` when there is a word for it.
+priv fn Worker.dial(mut w: Worker, i: u64, job: Job, list: [u8], client: Option<Caller>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.os.Libc } {
+    w.slots[i].ask = if job.tunnels() { .Start } else { .Done }
+    if !w.fill(i, job, list) { return }
+    w.slots[i].deadline = w.now + job.timeout_ns
+    // Running out of local ports or descriptors is not the word's fault.
+    let blame = true
+    let fd: i32 = try {
+        match move std.sys.Net.connect_start(job.way.addr)? {
+            .Connected(fd) => std.os.into_raw(move fd),
+            .InProgress(fd) => {
+                w.slots[i].dialing = true
+                std.os.into_raw(move fd)
+            },
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            blame = !(kind is .Other(code) && (code == std.os.EADDRNOTAVAIL || code == std.os.EMFILE))
+            -1
+        },
+    }
+    if fd >= 0 {
+        w.slots[i].fd = fd
+        w.open += 1
+        if w.watch(i, w.slots[i].dialing, true) && (w.slots[i].dialing || w.greet(i, job, client)) { return }
+    }
+    w.hang_up(i, blame)
+    w.redial_at = w.now + REDIAL_NS
+}
+
+/// Starts the conversation on a connection that is up, or takes it one step further: first with the
+/// proxy, then a TLS handshake, then the first requests.
+priv fn Worker.greet(mut w: Worker, i: u64, job: Job, client: Option<Caller>) -> bool needs { std.sys.Clock, std.sys.Poll, std.sys.Random, std.os.Libc } {
+    if w.slots[i].ask != .Done && job.proxy is .Some(p) {
+        let asked = p.step(job.origin, mut w.slots[i].ask, mut w.slots[i].rx, mut w.slots[i].tx)
+        match asked {
+            .More => return w.flush(i),
+            .Refused { .. } => return false,
+            .Up => {},
+        }
+        if !job.origin.secure {
+            let waiting = std.mem.replace(mut w.slots[i].plain, std.bytes.Bytes.new())
+            w.slots[i].tx.push_bytes(waiting)
+        }
+    }
+    if client is .Some(c) {
+        let .Some(seed) = fresh_seed() else { return false }
+        if job.way.old_tls {
+            let .Some(secret) = fresh_seed() else { return false }
+            w.put(i, .Old(Tls12.new(c.name, seed, secret, std.sys.Clock.wall(), c.protocols, mut w.slots[i].tx)))
+        } else {
+            w.put(i, .Shaking(c.client.handshake(seed, std.sys.Clock.wall())))
+        }
+        // With nothing received yet, this writes the client hello of TLS 1.3.
+        if w.unseal(i, client) is .Broken { return false }
+    }
+    w.flush(i)
+}
+
+pub fn fresh_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let bytes = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = bytes[i] }
+    .Some(seed)
+}
+
+priv fn Worker.take(mut w: Worker, i: u64) -> Tunnel { std.mem.replace(mut w.tunnels[i], .Off) }
+
+priv fn Worker.put(mut w: Worker, i: u64, move t: Tunnel) { std.mem.replace(mut w.tunnels[i], move t).end() }
+
+/// How reading slot `i`'s records went.
+@derive(Copy)
+priv enum Unsealed {
+    Open
+    PeerClosed
+    Broken
+}
+
+/// Moves the handshake along, then decrypts every whole record into `rx`.
+priv fn Worker.unseal(mut w: Worker, i: u64, client: Option<Caller>) -> Unsealed {
+    let t = match move w.take(i) {
+        .Shaking(hs) => {
+            let next: Option<Tunnel> = try {
+                match move hs.step(mut w.slots[i].wire, mut w.slots[i].tx)? {
+                    .NeedMore(hs) => .Some(.Shaking(hs)),
+                    .Established { session, .. } => .Some(.Up(session)),
+                }
+            } catch { tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => .None }
+            let .Some(t) = next else { return .Broken }
+            t
+        },
+        t => t,
+    }
+    match move t {
+        .Up(session) => {
+            let end: Unsealed = loop {
+                let step = try { session.open(mut w.slots[i].wire, mut w.slots[i].rx, mut w.slots[i].tx)? } catch { tls.Error.Cert { .. } | tls.Error.Alert { .. } | tls.Error.Protocol { .. } | tls.Error.Truncated { .. } | tls.Error.Io { .. } => break .Broken }
+                match step {
+                    .NeedMore => break .Open,
+                    .PeerClosed => break .PeerClosed,
+                    _ => continue,
+                }
+            }
+            w.put(i, .Up(session))
+            end
+        },
+        .Old(old) => {
+            let .Some(c) = client else { return .Broken }
+            let read = try old.open(c.roots, mut w.slots[i].wire, mut w.slots[i].rx, mut w.slots[i].tx)
+            w.put(i, .Old(old))
+            match read {
+                .Ok(closed) => if closed { .PeerClosed } else { .Open },
+                .Err(_) => .Broken,
+            }
+        },
+        t => {
+            w.put(i, move t)
+            .Open
+        },
+    }
+}
+
+/// Encrypts the requests waiting on slot `i`, once its handshake is done.
+priv fn Worker.seal(mut w: Worker, i: u64) -> bool {
+    let n = w.slots[i].plain.len()
+    if n == 0 { return true }
+    match move w.take(i) {
+        .Up(session) => {
+            w.slots[i].tx.reserve(tls.sealed_len(n))
+            let ok = session.seal(w.slots[i].plain, mut w.slots[i].tx).is_ok()
+            w.slots[i].plain.clear()
+            w.put(i, .Up(session))
+            ok
+        },
+        .Old(old) => {
+            let ok = true
+            if old.ready() {
+                w.slots[i].tx.reserve(tls.sealed_len(n))
+                ok = (try old.seal(w.slots[i].plain.view_of(), mut w.slots[i].tx)).is_ok()
+                w.slots[i].plain.clear()
+            }
+            w.put(i, .Old(old))
+            ok
+        },
+        t => {
+            w.put(i, move t)
+            true
+        },
+    }
+}
+
+/// Sends what slot `i` has queued. Returns false when the connection failed.
+priv fn Worker.flush(mut w: Worker, i: u64) -> bool needs { std.sys.Poll, std.os.Libc } {
+    if !w.seal(i) { return false }
+    // Until the handshake is done the requests wait in `plain`.
+    if w.slots[i].plain.len() == 0 {
+        for q in 0..w.slots[i].queue.len() {
+            if w.slots[i].queue[q].sent_at == 0 { w.slots[i].queue[q].sent_at = w.now }
+        }
+    }
+    while w.slots[i].sent < w.slots[i].tx.len() {
+        match send_some(w.slots[i].fd, w.slots[i].tx, w.slots[i].sent) {
+            .Moved(n) => { w.slots[i].sent += n },
+            .Blocked => return w.slots[i].wants_write || w.watch(i, true, false),
+            .Failed => return false,
+        }
+    }
+    w.slots[i].tx.clear()
+    w.slots[i].sent = 0
+    !w.slots[i].wants_write || w.watch(i, false, false)
+}
+
+/// Looks at a 3xx reply. Returns true when `word` moves on to where it points.
+priv fn Worker.redirected(mut w: Worker, i: u64, word: Word, r: Response, job: Job, list: [u8]) -> bool {
+    let location = header_value(w.slots[i].kept.view_range(0, r.head), "Location")
+    word.spell(list, job.reading, mut w.name)
+    let before: Option<Hop> = if word.hop > 0 { .Some(w.hops[word.hop - 1].clone()) } else { .None }
+    let here = if before is .Some(h) { h.place.clone() } else { job.template.place(w.name) }
+    let .Some((place, absolute)) = here.resolve(location) else { return false }
+    if !job.follow {
+        if job.recursion == .Directories && !job.probing && place.is_dir_of(here) { w.dirs.push(word) }
+        return false
+    }
+    if r.status == 300 || (r.status > 303 && r.status < 307) || r.status > 308 { return false }
+    let hop = Hop.after(before, job.template, r.status, place, absolute)
+    if hop.count > MAX_HOPS {
+        w.stats.failed += 1
+        if word.hop > 0 { w.spare.push(word.hop) }
+        return true
+    }
+    let next = Word { tries: 0, sent_at: 0, hop: 0, ..word }
+    if !hop.place.origin.same(job.origin) {
+        if word.hop > 0 { w.spare.push(word.hop) }
+        w.away.push(Away { word: next, hop: hop })
+        return true
+    }
+    next.hop = word.hop
+    if next.hop == 0 {
+        let n = w.spare.len()
+        if n > 0 {
+            next.hop = w.spare[n - 1]
+            w.spare.truncate(n - 1)
+        } else {
+            w.hops.push(hop.clone())
+            next.hop = w.hops.len()
+        }
+    }
+    w.hops[next.hop - 1] = hop
+    w.retries.push(next)
+    true
+}
+
+/// Books the finished reply to the oldest word on slot `i`.
+priv fn Worker.complete(mut w: Worker, i: u64, q: u64, job: Job, list: [u8]) {
+    let word = w.slots[i].queue[q]
+    w.slots[i].queue.remove(q) ?? word
+    let r = w.slots[i].reply
+    w.slots[i].reply = Response {}
+    w.slots[i].served += 1
+    w.failing = 0
+    w.answered = true
+    if job.filter.chasing && r.status >= 300 && r.status < 400 && w.redirected(i, word, r, job, list) {
+        w.slots[i].kept.clear()
+        return
+    }
+    if word.hop > 0 { w.spare.push(word.hop) }
+    w.stats.replies += 1
+    if r.status == 403 { w.stats.forbidden += 1 }
+    if r.status == 429 { w.stats.busy += 1 }
+    if !job.filter.open[r.status] {
+        w.slots[i].kept.clear()
+        return
+    }
+    if r.coding != .Plain && r.size > 0 { r.unpack(job.filter, mut w.slots[i].kept, mut w.unpacker) }
+    word.spell(list, job.reading, mut w.name)
+    let hit = job.filter.keeps(r, w.slots[i].kept, w.name)
+    if !hit {
+        w.slots[i].kept.clear()
+        return
+    }
+    let ns = w.now - word.sent_at
+    let head = w.slots[i].kept.view_range(0, r.head)
+    let location: str = if r.status >= 300 && r.status < 400 { header_value(head, "Location") } else { "" }
+    let content_type = header_value(head, "Content-Type")
+    let file = if job.keep_files && !job.probing { w.keep_file(i, word, r, job) } else { "" }
+    w.slots[i].kept.clear()
+    if !job.probing {
+        w.stats.hits += 1
+        if job.recursion == .Greedy { w.dirs.push(word) }
+        w.show(r, ns, job, location, file)
+    }
+    if job.saving || job.probing {
+        w.hits.push(Hit { word: word, reply: r, content_type: content_type, location: location, ns: ns, file: file })
+    }
+}
+
+/// Queues the file that -od writes for a hit: the request, then the reply. Returns its name, which
+/// is made the way ffuf does.
+priv fn Worker.keep_file(mut w: Worker, i: u64, word: Word, r: Response, job: Job) -> str {
+    let text = std.bytes.Bytes.new()
+    if word.hop > 0 { w.hops[word.hop - 1].render(job.template, w.name, mut text) } else { job.template.render(w.name, mut text) }
+    text.push_str("\n---- ↑ Request ---- Response ↓ ----\n\nHTTP/${if job.way.h2 { "2.0" } else { "1.1" }} ${r.status}\r\n")
+    text.push_bytes(w.slots[i].kept.view_range(0, r.head))
+    text.push_str("\r\n")
+    text.push_bytes(w.slots[i].kept.view_range(r.head, w.slots[i].kept.len()))
+    let name = std.bytes.Bytes.new()
+    for c in std.crypto.md5(text.view_of()) { name.push_hex(c.to_u64(), 2, .Lower) }
+    let name = name.into_str_lossy()
+    w.files.push((name.clone(), text.into_vec()))
+    name
+}
+
+/// Prints a hit: its line, or with -v the block of lines ffuf shows.
+priv fn Worker.show(mut w: Worker, r: Response, ns: u64, job: Job, location: str, file: str) {
+    let colour: str = if !job.colours || job.silent { "" } else { colour_of(r.status) }
+    let start = w.out.len()
+    if job.silent || !job.verbose {
+        w.out.push_str(colour)
+        if w.name.keys.len() == 1 {
+            w.out.push_bytes(w.name.get(0))
+        } else {
+            for k in 0..w.name.keys.len() {
+                if k > 0 { w.out.push_byte(' ') }
+                w.out.push_str(w.name.keys[k])
+                w.out.push_str(" : ")
+                w.out.push_bytes(w.name.get(k))
+            }
+        }
+        let width = w.out.len() - start - colour.len()
+        if !job.silent {
+            for _ in std.num.min(width, 23)..24 { w.out.push_byte(' ') }
+            put_counts(r, ns, mut w.out)
+            if !colour.is_empty() { w.out.push_str(PLAIN) }
+        }
+        w.out.push_byte('\n')
+        return
+    }
+    w.out.push_str(colour)
+    put_counts(r, ns, mut w.out)
+    if !colour.is_empty() { w.out.push_str(PLAIN) }
+    w.out.push_str("\n| URL | ")
+    put_values(job.template.url, w.name, .Raw, mut w.out)
+    if !location.is_empty() { w.out.push_str("\n| --> | $location") }
+    if !file.is_empty() { w.out.push_str("\n| RES | $file") }
+    for k in 0..w.name.keys.len() {
+        w.out.push_str("\n    * ")
+        w.out.push_str(w.name.keys[k])
+        w.out.push_str(": ")
+        w.out.push_bytes(w.name.get(k))
+    }
+    w.out.push_str("\n\n")
+}
+
+const PLAIN: str = "\x1b[0m"
+
+/// The terminal colour for a status, as in ffuf.
+priv fn colour_of(status: u64) -> str {
+    match status / 100 {
+        2 => "\x1b[32m",
+        3 => "\x1b[34m",
+        4 => "\x1b[33m",
+        5 => "\x1b[31m",
+        _ => PLAIN,
+    }
+}
+
+priv fn put_counts(r: Response, ns: u64, mut out: std.bytes.Bytes) {
+    out.push_str("[Status: ")
+    out.push_u64(r.status)
+    out.push_str(", Size: ")
+    out.push_u64(r.size)
+    out.push_str(", Words: ")
+    out.push_u64(r.words)
+    out.push_str(", Lines: ")
+    out.push_u64(r.lines)
+    out.push_str(", Duration: ")
+    out.push_u64(ns / 1_000_000)
+    out.push_str("ms]")
+}
+
+/// Handles the end of slot `i`'s connection, which is also how a reply with no length ends.
+priv fn Worker.on_end(mut w: Worker, i: u64, clean: bool, job: Job, list: [u8]) needs { std.sys.Net } {
+    if clean && w.slots[i].reply.phase == .UntilClose {
+        w.complete(i, 0, job, list)
+        w.hang_up(i, false)
+    } else {
+        // A server may close a kept-alive connection between replies: no one's fault. With HTTP/2 it
+        // announces that, so an unannounced end counts against the oldest word.
+        let between = !job.way.h2 && w.slots[i].served > 0 && w.slots[i].reply.phase == .Head && w.slots[i].rx.len() == 0
+        w.hang_up(i, !between)
+    }
+}
+
+/// Reads once from slot `i`, books every whole reply and sends the next words.
+priv fn Worker.receive(mut w: Worker, i: u64, job: Job, list: [u8], client: Option<Caller>) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let asking = w.slots[i].ask != .Done
+    let secure = job.origin.secure && !asking
+    let got = if secure { recv_some(w.slots[i].fd, mut w.slots[i].wire) } else { recv_some(w.slots[i].fd, mut w.slots[i].rx) }
+    match got {
+        .Blocked => return,
+        .Failed => {
+            w.on_end(i, false, job, list)
+            return
+        },
+        .Moved(n) => if n == 0 {
+            w.on_end(i, true, job, list)
+            return
+        },
+    }
+    if asking {
+        if !w.greet(i, job, client) {
+            w.hang_up(i, true)
+            w.redial_at = w.now + REDIAL_NS
+        }
+        return
+    }
+    let peer_closed = false
+    if secure {
+        match w.unseal(i, client) {
+            .Open => {},
+            .PeerClosed => { peer_closed = true },
+            .Broken => {
+                w.hang_up(i, true)
+                return
+            },
+        }
+    }
+    let before = w.slots[i].served
+    if job.way.h2 {
+        if !w.hear(i, job, list) {
+            w.hang_up(i, true)
+            return
+        }
+        if peer_closed {
+            w.on_end(i, true, job, list)
+            return
+        }
+        if w.slots[i].served > before { w.slots[i].deadline = w.now + job.timeout_ns }
+        w.go_on(i, job, list)
+        return
+    }
+    let at: u64 = 0
+    while w.slots[i].queue.len() > 0 {
+        let (fed, next) = w.slots[i].reply.feed(w.slots[i].rx, at, job.filter, job.template.is_head, mut w.slots[i].kept)
+        at = next
+        match fed {
+            .More => break,
+            .Bad => {
+                w.hang_up(i, true)
+                return
+            },
+            .Done => {
+                let closes = w.slots[i].reply.closes
+                w.complete(i, 0, job, list)
+                if closes {
+                    w.hang_up(i, false)
+                    return
+                }
+            },
+        }
+    }
+    if at == w.slots[i].rx.len() { w.slots[i].rx.clear() } else { w.slots[i].rx.consume(at) }
+    if w.slots[i].queue.len() == 0 && w.slots[i].rx.len() > 0 {
+        // Bytes nobody asked for, such as a 408 on an idle connection. They answer no word.
+        w.hang_up(i, false)
+        return
+    }
+    if peer_closed {
+        w.on_end(i, true, job, list)
+        return
+    }
+    if w.slots[i].served == before {
+        // A handshake or a key update may have something to send.
+        if secure && !w.flush(i) { w.hang_up(i, true) }
+        return
+    }
+    w.slots[i].deadline = w.now + job.timeout_ns
+    w.go_on(i, job, list)
+}
+
+/// Sends the next words on slot `i`, or closes it when there are none.
+priv fn Worker.go_on(mut w: Worker, i: u64, job: Job, list: [u8]) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    if !w.fill(i, job, list) {
+        // Under a rate limit the connection waits for its next turn: see `pace`.
+        if job.gap_ns == 0 || !w.has_work() || w.slots[i].mux.leaving { w.hang_up(i, false) }
+    } else if !w.flush(i) {
+        w.hang_up(i, false)
+    }
+}
+
+/// Takes the HTTP/2 frames that slot `i` received. Returns false when the server broke the protocol.
+priv fn Worker.hear(mut w: Worker, i: u64, job: Job, list: [u8]) -> bool {
+    let at: u64 = 0
+    let ok = loop {
+        let step = w.slots[i].mux.take(w.slots[i].rx, mut at, job.filter, mut w.slots[i].plain)
+        match step {
+            .More => break true,
+            .Bad => break false,
+            .Nothing => {},
+            .Done(k) => {
+                w.slots[i].reply = w.slots[i].mux.streams[k].reply
+                w.slots[i].kept = std.mem.replace(mut w.slots[i].mux.streams[k].kept, std.bytes.Bytes.new())
+                w.slots[i].mux.end(k)
+                w.complete(i, k, job, list)
+            },
+            .Refused(k) => {
+                w.slots[i].mux.end(k)
+                // It is over its limit. Alone on the connection, that is the word's own doing.
+                let others = w.slots[i].mux.streams.len()
+                w.slots[i].mux.most = std.num.max(others, 1)
+                w.give_back(i, k, others == 0)
+            },
+            .Failed(k) => {
+                w.slots[i].mux.end(k)
+                w.give_back(i, k, true)
+            },
+            .Leaving(last) => {
+                let k = w.slots[i].mux.streams.len()
+                while k > 0 {
+                    k -= 1
+                    if w.slots[i].mux.streams[k].id > last {
+                        w.slots[i].mux.end(k)
+                        // A server that never gets to a single word has to end sometime.
+                        w.give_back(i, k, k == 0 && w.slots[i].served == 0)
+                    }
+                }
+            },
+        }
+    }
+    if at == w.slots[i].rx.len() { w.slots[i].rx.clear() } else { w.slots[i].rx.consume(at) }
+    ok
+}
+
+/// Takes word `q` off slot `i` for another try.
+priv fn Worker.give_back(mut w: Worker, i: u64, q: u64, blame: bool) {
+    let word = w.slots[i].queue[q]
+    w.slots[i].queue.remove(q) ?? word
+    w.requeue(word, blame)
+}
+
+/// Gives up on the HTTP/2 requests of slot `i` that took too long, while others get replies.
+priv fn Worker.expire(mut w: Worker, i: u64, job: Job, list: [u8]) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let late = false
+    let q = w.slots[i].queue.len()
+    while q > 0 {
+        q -= 1
+        let sent_at = w.slots[i].queue[q].sent_at
+        if sent_at > 0 && w.now > sent_at + job.timeout_ns {
+            w.slots[i].mux.cancel(q, mut w.slots[i].plain)
+            w.give_back(i, q, true)
+            late = true
+        }
+    }
+    if late { w.go_on(i, job, list) }
+}
+
+/// Under a rate limit, gives waiting connections their next words, or closes them once none is left.
+priv fn Worker.pace(mut w: Worker, job: Job, list: [u8]) needs { std.sys.Net, std.sys.Poll, std.os.Libc } {
+    for i in 0..job.conns {
+        if w.slots[i].fd < 0 || w.slots[i].dialing { continue }
+        // Pipelined words wait for each other, so only HTTP/2 adds to those under way.
+        let busy = w.slots[i].queue.len()
+        if busy > 0 && (!job.way.h2 || busy >= job.depth || !w.slots[i].mux.open()) { continue }
+        if w.has_work() && !w.may_send(job) { return }
+        if w.fill(i, job, list) {
+            if busy == 0 { w.slots[i].deadline = w.now + job.timeout_ns }
+            if !w.flush(i) { w.hang_up(i, false) }
+        } else if !w.has_work() {
+            w.hang_up(i, false)
+        }
+    }
+}
+
+/// How long to wait for events before there is something else to do.
+priv fn Worker.patience(w: Worker, job: Job) -> u64 {
+    let most = if w.now < w.redial_at { REDIAL_NS } else { TICK_NS }
+    if w.has_work() && !w.may_send(job) { std.num.min(most, w.next_at - w.now) } else { most }
+}
+
+priv fn Worker.on_event(mut w: Worker, ev: std.sys.PollEvent, job: Job, list: [u8], client: Option<Caller>) needs { std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.os.Libc } {
+    let i = ev.token.raw & 0xFF_FFFF
+    if w.slots[i].fd < 0 || w.slots[i].epoch != ev.token.raw >> 24 { return }
+    if w.slots[i].dialing {
+        let f = std.os.from_raw(w.slots[i].fd)
+        let up = try {
+            std.sys.Net.connect_finish(f)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        let _ = std.os.into_raw(move f)
+        w.slots[i].dialing = false
+        if !up || !w.greet(i, job, client) {
+            w.hang_up(i, true)
+            w.redial_at = w.now + REDIAL_NS
+        }
+        return
+    }
+    if ev.writable && !w.flush(i) {
+        w.hang_up(i, true)
+        return
+    }
+    if ev.readable || ev.hangup || ev.error { w.receive(i, job, list, client) }
+}
+
+pub fn caller_of(name: tls.ServerName, roots: std.sync.Shared<tls.TrustStore>, h2: bool) -> Caller {
+    let protocols: Vec<str> = [if h2 { "h2" } else { "http/1.1" }]
+    Caller { client: client_of(name, roots, protocols), name: name.clone(), roots: roots.share(), protocols: protocols }
+}
+
+pub fn client_of(name: tls.ServerName, roots: std.sync.Shared<tls.TrustStore>, protocols: Vec<str>) -> tls.Client {
+    tls.Client.from_shared(name.clone(), roots.share(), protocols.clone(), [])
+}
+
+/// One worker: its own poller and connections, run until the wordlist is spent. It is number
+/// `k` of `crew`, which decides its share of the seeds and its turn under a rate limit.
+pub fn work(job: Job, list: [u8], client: Option<Caller>, gate: view std.sync.Mutex<Board>, k: u64, crew: u64) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let w = Worker {
+        slots: [],
+        tunnels: Vec.new_linear(),
+        claim: Claim {},
+        retries: [],
+        poll: std.sys.Poll.open()?,
+        out: std.bytes.Bytes.new(),
+        files: [],
+        name: Values.new(job.reading),
+        hits: [],
+        dirs: [],
+        away: [],
+        hops: [],
+        spare: [],
+        next_at: std.perf.now_ns() + job.gap_ns / crew * k,
+        stats: Stats {},
+        told: Stats {},
+        unpacker: Unpacker.new(),
+    }
+    let s = k
+    while s < job.seeds.len() {
+        w.hops.push(job.seeds[s].hop.clone())
+        w.retries.push(Word { hop: w.hops.len(), ..job.seeds[s].word })
+        s += crew
+    }
+    s = k
+    while s < job.again.len() {
+        w.retries.push(Word { tries: 0, sent_at: 0, hop: 0, ..job.again[s] })
+        s += crew
+    }
+    for _ in 0..job.conns {
+        w.slots.push(Slot.new())
+        w.tunnels.push_linear(.Off)
+    }
+    let ready: Vec<std.sys.PollEvent> = Vec.with_capacity(std.sys.POLL_BATCH)
+    let sweep_at: u64 = 0
+    let broke = try {
+        if job.stop_fd >= 0 { std.sys.Poll.register(mut w.poll, job.stop_fd, STOP, std.sys.Interest.of(.Readable))? }
+        while (w.open > 0 || w.has_work()) && !job.stop.load(.Relaxed) {
+            w.now = std.perf.now_ns()
+            if job.gap_ns > 0 { w.pace(job, list) }
+            if w.open < job.conns && w.has_work() && w.now >= w.redial_at && w.may_send(job) {
+                for i in 0..job.conns {
+                    if w.slots[i].fd < 0 && w.has_work() && w.now >= w.redial_at { w.dial(i, job, list, client) }
+                }
+            }
+            if w.open == 0 && !w.has_work() { break }
+            let _ = std.sys.Poll.wait(mut w.poll, mut ready, .Some(w.patience(job)))?
+            w.now = std.perf.now_ns()
+            for e in 0..ready.len() {
+                let ev = ready[e]
+                if ev.token.raw == STOP.raw {
+                    job.stop.store(true, .Relaxed)
+                    continue
+                }
+                w.on_event(ev, job, list, client)
+            }
+            let tick = w.now >= sweep_at
+            if tick {
+                sweep_at = w.now + TICK_NS
+                for i in 0..job.conns {
+                    if w.slots[i].queue.len() == 0 { continue }
+                    if w.now > w.slots[i].deadline { w.hang_up(i, true) } else if job.way.h2 { w.expire(i, job, list) }
+                }
+            }
+            if tick || (job.wary && (w.stats.replies >= w.told.replies + 32 || w.failing != w.failing_told)) {
+                gate.with { b => {
+                    b.done += w.stats.replies + w.stats.failed - w.told.replies - w.told.failed
+                    b.failed += w.stats.failed - w.told.failed
+                    b.recent += w.stats.replies - w.told.replies
+                    b.forbidden += w.stats.forbidden - w.told.forbidden
+                    b.failing = if w.answered { w.failing } else { b.failing + w.failing - w.failing_told }
+                    b.busy += w.stats.busy - w.told.busy
+                    b.judge(w.now)
+                    if b.halt != .No { job.stop.store(true, .Relaxed) }
+                    b.show(w.now)
+                } }
+                w.told = w.stats
+                w.failing_told = w.failing
+                w.answered = false
+            }
+            for f in w.files {
+                let (name, text) = f
+                std.sys.Fs.write("${job.dir}/$name", text)?
+            }
+            w.files.clear()
+            if w.out.len() > 0 {
+                gate.with { _ => {
+                    if job.live { std.sys.Stdio.write_err_bytes(CLEAR_LINE)? }
+                    std.sys.Stdio.write_out(w.out)?
+                } }
+                w.out.clear()
+            }
+        }
+        false
+    } catch { std.sys.IoError { .. } => true }
+    std.sys.Poll.close(mut w.poll) ?? ()
+    w.finish(broke)
+}
+
+priv fn Worker.finish(move w: Worker, broke: bool) -> Report {
+    let Worker { files: _, tunnels, stats, hits, dirs, away, unpacker: _, failing: _, failing_told: _, answered: _, hops: _, spare: _, told: _, next_at: _, name: _, slots: _, open: _, claim: _, drained: _, retries: _, poll: _, now: _, redial_at: _, out: _ } = w
+    Vec.drain_with(move tunnels) { move t => t.end() }
+    Report { stats, hits, dirs, away, broke }
+}

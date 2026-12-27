@@ -1,0 +1,207 @@
+namespace leech
+
+/// What a rendered request inserts after a part's literal bytes.
+@derive(Copy, Eq)
+pub enum Hole {
+    None
+    /// A value, percent-encoded where a request line cannot carry the byte.
+    Url { key: u64 }
+    /// A value as it is.
+    Raw { key: u64 }
+    /// The body length: `fixed` plus the values in the body.
+    Length { fixed: u64 }
+}
+
+pub struct Part {
+    lit: std.bytes.Bytes
+    hole: Hole
+}
+
+/// One HTTP/1.1 request compiled down to literals and holes.
+pub struct Template {
+    parts: Vec<Part>
+    host: str
+    port: u16
+    is_head: bool
+    secure: bool
+    /// The keyword of each hole in the body.
+    in_body: Vec<u64>
+    /// As the user wrote it, to show which URL a hit has.
+    url: str
+    /// What it was compiled from, for the requests that follow a redirect.
+    method: str
+    target: str
+    headers: Vec<str>
+    body: str
+    /// Set when an HTTP proxy passes plain requests on: the header line that logs in to it, which
+    /// may be empty. Such requests name the whole URL.
+    via: Option<str>
+}
+
+pub struct BadRequest {
+    why: str
+}
+
+/// Appends `text`, turning each keyword into a hole. Returns how many it found.
+priv fn add_text(mut parts: Vec<Part>, mut lit: std.bytes.Bytes, text: [u8], keys: Vec<str>, url: bool) -> u64 {
+    let at: u64 = 0
+    let holes: u64 = 0
+    while at < text.len() {
+        let (hit, k) = next_key(text, at, keys)
+        lit.push_bytes(text[at..hit])
+        if hit == text.len() { break }
+        parts.push(Part { lit: std.mem.replace(mut lit, std.bytes.Bytes.new()), hole: if url { .Url(k) } else { .Raw(k) } })
+        holes += 1
+        at = hit + keys[k].len()
+    }
+    holes
+}
+
+pub fn header_is(line: str, name: str) -> bool {
+    let b: [u8] = line
+    b.len() > name.len() && b[name.len()] == ':' && std.bytes.eq_ignore_ascii_case(b, 0, name.len(), name)
+}
+
+/// Compiles the request. Keywords may stand in the path, query, method, headers and body. `via` is
+/// `Template.via`.
+pub fn Spec.compile(s: Spec, keys: Vec<str>, via: Option<str>) -> Template fails { BadRequest } {
+    let url = s.url.clone()
+    let method = s.method.clone()
+    let headers = s.headers.clone()
+    let body = s.body.clone()
+    let secure = url.starts_with("https://")
+    if !secure && !url.starts_with("http://") {
+        fail BadRequest { why: "the URL must start with http:// or https://" }
+    }
+    let rest = url[(if secure { 8 } else { 7 })..]
+    let raw: [u8] = rest
+    let end = std.bytes.find_byte3(raw, 0, raw.len(), '/', '?', '#')
+    let stop = std.bytes.find_byte(raw, end, raw.len(), '#')
+    let authority = rest[0..end]
+    if has_key(authority, keys) {
+        fail BadRequest { why: "to fuzz the host, give the server's address with -u and the rest with -H 'Host: FUZZ.example.com'" }
+    }
+    if authority.is_empty() || authority.contains("@") || authority.contains("[") {
+        fail BadRequest { why: "the URL needs a plain host or host:port" }
+    }
+    let colon = authority.find(":") ?? authority.len()
+    let port: u64 = if colon == authority.len() { if secure { 443 } else { 80 } } else { std.num.parse_u64(authority[colon + 1..]) ?? 0 }
+    if port == 0 || port > 65535 {
+        fail BadRequest { why: "the port must be 1 to 65535" }
+    }
+
+    let parts: Vec<Part> = []
+    let lit = std.bytes.Bytes.new()
+    let holes = add_text(mut parts, mut lit, method, keys, false)
+    lit.push_byte(' ')
+    if !secure && via is .Some(_) { lit.push_str("http://$authority") }
+    if end == raw.len() || raw[end] != '/' {
+        lit.push_byte('/')
+    }
+    holes += add_text(mut parts, mut lit, raw[end..stop], keys, true)
+    lit.push_str(" HTTP/1.1\r\n")
+
+    let has_host = false
+    let has_agent = false
+    let has_length = false
+    let in_body: Vec<u64> = []
+    for h in headers {
+        if h.contains("\n") || h.contains("\r") || !h.contains(":") {
+            fail BadRequest { why: "a header must look like 'Name: value'" }
+        }
+        has_host = has_host || header_is(h, "host")
+        has_agent = has_agent || header_is(h, "user-agent")
+        has_length = has_length || header_is(h, "content-length")
+        holes += add_text(mut parts, mut lit, h, keys, false)
+        lit.push_str("\r\n")
+    }
+    if !secure && via is .Some(login) { lit.push_str(login) }
+    if !has_host {
+        lit.push_str("Host: $authority\r\n")
+    }
+    if !has_agent {
+        lit.push_str("User-Agent: leech/0.1\r\n")
+    }
+    if !body.is_empty() && !has_length {
+        let raw: [u8] = body
+        let fixed: u64 = 0
+        let at: u64 = 0
+        while at < raw.len() {
+            let (hit, k) = next_key(raw, at, keys)
+            fixed += hit - at
+            if hit == raw.len() { break }
+            in_body.push(k)
+            at = hit + keys[k].len()
+        }
+        lit.push_str("Content-Length: ")
+        parts.push(Part {
+            lit: std.mem.replace(mut lit, std.bytes.Bytes.new()),
+            hole: .Length(fixed),
+        })
+        lit.push_str("\r\n")
+    }
+    lit.push_str("\r\n")
+    holes += add_text(mut parts, mut lit, body, keys, false)
+    parts.push(Part { lit: move lit, hole: .None })
+    if holes == 0 {
+        fail BadRequest { why: "put ${if keys.is_empty() { "FUZZ" } else { keys[0].clone() }} in the URL, a header or the body" }
+    }
+    Template {
+        parts: move parts,
+        host: authority[0..colon].clone(),
+        port: port.to_u16(),
+        is_head: method == "HEAD",
+        secure: secure,
+        in_body: move in_body,
+        url: url.clone(),
+        method: method.clone(),
+        target: if end < raw.len() && raw[end] == '/' { rest[end..stop].clone() } else { "/${rest[end..stop]}" },
+        headers: headers.clone(),
+        body: body.clone(),
+        via: via.clone(),
+    }
+}
+
+pub fn Template.origin(t: Template) -> Origin { Origin { secure: t.secure, host: t.host.lower(), port: t.port } }
+
+/// The URL that asks for `v`.
+pub fn Template.place(t: Template, v: Values) -> Place {
+    let target = std.bytes.Bytes.new()
+    put_values(t.target, v, .Url, mut target)
+    Place { origin: t.origin(), target: target.into_str_lossy() }
+}
+
+/// Appends `text`, percent-encoded where a request line cannot carry the byte.
+pub fn put_encoded(text: [u8], mut out: std.bytes.Bytes) {
+    for c in text {
+        if is_url_byte(c) {
+            out.push_byte(c)
+        } else {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        }
+    }
+}
+
+/// True for a byte a request target can carry as it is. `%` stays, so encoded words pass through.
+@inline
+priv fn is_url_byte(c: u8) -> bool {
+    c > ' ' && c < 127 && c != '#' && c != '"' && c != '<' && c != '>'
+}
+
+/// Appends the whole request for `v` to `out`.
+pub fn Template.render(t: Template, v: Values, mut out: std.bytes.Bytes) {
+    for p in t.parts {
+        out.push_bytes(p.lit)
+        match p.hole {
+            .None => {},
+            .Raw(k) => out.push_bytes(v.get(k)),
+            .Length(fixed) => {
+                let n = fixed
+                for k in t.in_body { n += v.get(k).len() }
+                out.push_u64(n)
+            },
+            .Url(k) => put_encoded(v.get(k), mut out),
+        }
+    }
+}

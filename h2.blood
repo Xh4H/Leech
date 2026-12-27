@@ -1,0 +1,271 @@
+namespace leech
+
+/// One HTTP/2 connection (RFC 9113) without its I/O. Requests come in as the HTTP/1.1 text that
+/// `Template` and `Hop` write, and each reply is measured the way an HTTP/1.1 one is.
+pub struct Mux {
+    /// The requests under way, in the order of the slot's queue.
+    streams: Vec<Stream> = []
+    next_id: u64 = 1
+    table: Hpack
+    /// How many body bytes the server takes now, in all and at the start of a stream.
+    room: i64 = 65535
+    first_room: i64 = 65535
+    /// How many requests at a time it takes.
+    most: u64 = 100
+    /// Bytes received since it last heard that there is room for more.
+    eaten: u64 = 0
+    /// A header block that goes on in the next frame, and the stream it is for.
+    block: std.bytes.Bytes
+    block_id: u64 = 0
+    block_ends: bool = false
+    /// It takes no more requests on this connection.
+    leaving: bool = false
+}
+
+priv struct Stream {
+    id: u64
+    reply: Response
+    kept: std.bytes.Bytes
+    room: i64
+    /// The part of the request's body that is still waiting for room.
+    unsent: std.bytes.Bytes
+}
+
+/// What a frame led to. `k` is a place in `streams`.
+@derive(Copy)
+pub enum Step {
+    /// The frame has not all arrived.
+    More
+    /// The server broke the protocol.
+    Bad
+    Nothing
+    Done { k: u64 }
+    /// The server did not look at the request.
+    Refused { k: u64 }
+    Failed { k: u64 }
+    /// It is about to close, and did not look at requests with a higher id than this.
+    Leaving { last: u64 }
+}
+
+priv const MAX_FRAME: u64 = 16384
+priv const MAX_BLOCK: u64 = 256 * 1024
+priv const MAX_ROOM: u64 = 0x7fff_ffff
+/// Room for replies is topped up when this much is used, long before it runs out.
+priv const TOP_UP: u64 = 1 << 29
+
+pub fn Mux.new() -> Mux { Mux { table: Hpack.new(), block: std.bytes.Bytes.new() } }
+
+priv fn put_frame(kind: u8, flags: u8, id: u64, body: [u8], mut out: std.bytes.Bytes) {
+    out.push_u24_be(body.len().to_u32())
+    out.push_byte(kind)
+    out.push_byte(flags)
+    out.push_u32_be(id.to_u32())
+    out.push_bytes(body)
+}
+
+priv fn put_window(id: u64, more: u64, mut out: std.bytes.Bytes) {
+    let body: [u8; 4] = [0; 4]
+    std.bytes.store_u32_be_slice(mut body, 0, more.to_u32())
+    put_frame(8, 0, id, body, mut out)
+}
+
+/// Whether more requests can go out now.
+pub fn Mux.open(m: Mux) -> bool { !m.leaving && m.streams.len() < m.most }
+
+/// Fields that belong to an HTTP/1.1 connection and may not appear here (§8.2.2).
+priv const HOP_FIELDS: [str; 7] = ["connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "http2-settings"]
+
+/// Queues the HTTP/1.1 request `text` in `out`.
+pub fn Mux.ask(mut m: Mux, text: [u8], mut out: std.bytes.Bytes) {
+    if m.next_id == 1 {
+        out.push_str("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+        // No pushed replies, and as much room as there can be for each reply.
+        put_frame(4, 0, 0, [0, 2, 0, 0, 0, 0, 0, 4, 0x7f, 0xff, 0xff, 0xff], mut out)
+        put_window(0, MAX_ROOM - 65535, mut out)
+    }
+    let end = std.bytes.find(text, 0, text.len(), HEAD_END)
+    let line = std.bytes.find_byte(text, 0, end, '\r')
+    let space = std.bytes.find_byte(text, 0, line, ' ')
+    let block = std.bytes.Bytes.new()
+    put_known(2, text[0..space], mut block)
+    // The line ends in " HTTP/1.1".
+    put_known(4, text[space + 1..line - 9], mut block)
+    // Scheme https.
+    block.push_byte(0x87)
+    let rest = std.bytes.Bytes.new()
+    let at = line + 2
+    while at < end {
+        let stop = std.bytes.find_byte(text, at, end, '\r')
+        let colon = std.bytes.find_byte(text, at, stop, ':')
+        let from = std.num.min(colon + 1, stop)
+        while from < stop && text[from] == ' ' { from += 1 }
+        let name = text[at..colon]
+        let known = false
+        for h in HOP_FIELDS { known = known || (h.len() == name.len() && std.bytes.eq_ignore_ascii_case(name, 0, name.len(), h)) }
+        if name.len() == 4 && std.bytes.eq_ignore_ascii_case(name, 0, 4, "host") {
+            put_known(1, text[from..stop], mut block)
+        } else if !known {
+            put_named(name, text[from..stop], mut rest)
+        }
+        at = stop + 2
+    }
+    // Names that start with a colon come first.
+    block.push_bytes(rest.view_of())
+    let id = m.next_id
+    m.next_id += 2
+    if m.next_id > MAX_ROOM - 2 { m.leaving = true }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(text[end + 4..text.len()])
+    let ends: u8 = if body.len() == 0 { 1 } else { 0 }
+    let sent = std.num.min(block.len(), MAX_FRAME)
+    put_frame(1, ends | (if sent == block.len() { 4 } else { 0 }), id, block.view_range(0, sent), mut out)
+    while sent < block.len() {
+        let to = std.num.min(sent + MAX_FRAME, block.len())
+        put_frame(9, if to == block.len() { 4 } else { 0 }, id, block.view_range(sent, to), mut out)
+        sent = to
+    }
+    m.streams.push(Stream { id: id, reply: Response {}, kept: std.bytes.Bytes.new(), room: m.first_room, unsent: body })
+    if ends == 0 { m.send_bodies(mut out) }
+}
+
+/// Sends as much of the waiting bodies as there is room for.
+priv fn Mux.send_bodies(mut m: Mux, mut out: std.bytes.Bytes) {
+    for k in 0..m.streams.len() {
+        while m.streams[k].unsent.len() > 0 {
+            let room = std.num.min(m.room, m.streams[k].room)
+            if room <= 0 { break }
+            let n = std.num.min(std.num.min(room.to_u64(), MAX_FRAME), m.streams[k].unsent.len())
+            put_frame(0, if n == m.streams[k].unsent.len() { 1 } else { 0 }, m.streams[k].id, m.streams[k].unsent.view_range(0, n), mut out)
+            m.streams[k].unsent.consume(n)
+            m.streams[k].room -= n.to_i64()
+            m.room -= n.to_i64()
+        }
+    }
+}
+
+/// Forgets request `k`.
+pub fn Mux.end(mut m: Mux, k: u64) {
+    try { let _ = m.streams.remove(k)? } catch { std.NotFound { .. } => {} }
+}
+
+/// Gives up on request `k`.
+pub fn Mux.cancel(mut m: Mux, k: u64, mut out: std.bytes.Bytes) {
+    put_frame(3, 0, m.streams[k].id, [0, 0, 0, 8], mut out)
+    m.end(k)
+}
+
+priv fn Mux.find(m: Mux, id: u64) -> Option<u64> {
+    for k in 0..m.streams.len() { if m.streams[k].id == id { return .Some(k) } }
+    .None
+}
+
+/// The part of a frame between its padding.
+priv fn unpad(body: [u8], flags: u8) -> Option<[u8]> {
+    if flags & 8 == 0 { return .Some(body) }
+    if body.len() == 0 || body[0].to_u64() >= body.len() { return .None }
+    .Some(body[1..body.len() - body[0].to_u64()])
+}
+
+/// Takes the frame at `at`. Answers to the server go to `out`.
+pub fn Mux.take(mut m: Mux, d: [u8], mut at: u64, f: Filter, mut out: std.bytes.Bytes) -> Step {
+    if d.len() - at < 9 { return .More }
+    let n = std.bytes.load_u24_be(d, at).to_u64()
+    if n > MAX_FRAME { return .Bad }
+    if d.len() - at < 9 + n { return .More }
+    let kind = d[at + 3]
+    let flags = d[at + 4]
+    let id = std.bytes.load_u32_be(d, at + 5).to_u64() & MAX_ROOM
+    let body = d[at + 9..at + 9 + n]
+    at += 9 + n
+    if m.block_id != 0 && (kind != 9 || id != m.block_id) { return .Bad }
+    match kind {
+        0 => {
+            m.eaten += n
+            if m.eaten > TOP_UP {
+                put_window(0, m.eaten, mut out)
+                m.eaten = 0
+            }
+            let .Some(data) = unpad(body, flags) else { return .Bad }
+            // Data may still arrive for a request that was given up.
+            let .Some(k) = m.find(id) else { return .Nothing }
+            if m.streams[k].reply.status == 0 { return .Bad }
+            m.streams[k].reply.count(data, f, mut m.streams[k].kept)
+            if flags & 1 != 0 { .Done(k) } else { .Nothing }
+        },
+        1 => {
+            let .Some(part) = unpad(body, flags) else { return .Bad }
+            let from: u64 = if flags & 32 != 0 { 5 } else { 0 }
+            if from > part.len() || id == 0 { return .Bad }
+            m.block.clear()
+            m.block.push_bytes(part[from..part.len()])
+            m.block_ends = flags & 1 != 0
+            if flags & 4 != 0 { return m.head(id, f) }
+            m.block_id = id
+            .Nothing
+        },
+        9 => {
+            if m.block_id == 0 || m.block.len() + n > MAX_BLOCK { return .Bad }
+            m.block.push_bytes(body)
+            if flags & 4 == 0 { return .Nothing }
+            m.block_id = 0
+            m.head(id, f)
+        },
+        3 => {
+            if n != 4 { return .Bad }
+            let .Some(k) = m.find(id) else { return .Nothing }
+            if std.bytes.load_u32_be(body, 0) == 7 { .Refused(k) } else { .Failed(k) }
+        },
+        4 => {
+            if flags & 1 != 0 { return .Nothing }
+            if n % 6 != 0 { return .Bad }
+            for s in 0..n / 6 {
+                let value = std.bytes.load_u32_be(body, s * 6 + 2).to_u64()
+                match std.bytes.load_u16_be(body, s * 6) {
+                    3 => { m.most = std.num.max(value, 1) },
+                    4 => {
+                        if value > MAX_ROOM { return .Bad }
+                        for k in 0..m.streams.len() { m.streams[k].room += value.to_i64() - m.first_room }
+                        m.first_room = value.to_i64()
+                    },
+                    _ => {},
+                }
+            }
+            put_frame(4, 1, 0, [], mut out)
+            m.send_bodies(mut out)
+            .Nothing
+        },
+        6 => {
+            if n != 8 { return .Bad }
+            if flags & 1 == 0 { put_frame(6, 1, 0, body, mut out) }
+            .Nothing
+        },
+        7 => {
+            if n < 8 { return .Bad }
+            m.leaving = true
+            .Leaving(std.bytes.load_u32_be(body, 0).to_u64() & MAX_ROOM)
+        },
+        8 => {
+            if n != 4 { return .Bad }
+            let more = (std.bytes.load_u32_be(body, 0).to_u64() & MAX_ROOM).to_i64()
+            if id == 0 { m.room += more } else if m.find(id) is .Some(k) { m.streams[k].room += more }
+            m.send_bodies(mut out)
+            .Nothing
+        },
+        // Pushed replies were declined.
+        5 => .Bad,
+        _ => .Nothing,
+    }
+}
+
+/// Reads the header block that `m.block` holds in full.
+priv fn Mux.head(mut m: Mux, id: u64, f: Filter) -> Step {
+    let text = std.bytes.Bytes.new()
+    // Even a block nobody waits for changes the table.
+    let .Some(status) = m.table.decode(m.block.view_of(), f, mut text) else { return .Bad }
+    let .Some(k) = m.find(id) else { return .Nothing }
+    if m.streams[k].reply.status == 0 {
+        if status < 200 { return if status == 0 || m.block_ends { .Bad } else { .Nothing } }
+        m.streams[k].reply.begin(status, text.view_of(), f, mut m.streams[k].kept)
+    }
+    if m.block_ends { .Done(k) } else { .Nothing }
+}

@@ -1,0 +1,84 @@
+namespace leech
+
+/// How a reply's body is compressed.
+@derive(Copy, Eq)
+pub enum Coding {
+    Plain
+    Gzip
+    Deflate
+    Brotli
+    Zstd
+}
+
+/// Reads a Content-Encoding value. One leech does not know counts as plain.
+pub fn Coding.of(value: [u8]) -> Coding {
+    let name = std.bytes.Bytes.new()
+    for c in value { if c != ' ' && c != '\t' { name.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) } }
+    match name.into_str_lossy() {
+        "gzip" | "x-gzip" => .Gzip,
+        "deflate" => .Deflate,
+        "br" => .Brotli,
+        "zstd" => .Zstd,
+        _ => .Plain,
+    }
+}
+
+/// The largest body leech unpacks, so a small reply cannot fill the memory.
+const MAX_UNPACKED: u64 = 16_777_216
+
+/// What decompressing needs from one reply to the next.
+pub struct Unpacker {
+    /// The last body unpacked, and what it was before. Misses often look the same, so the next one
+    /// may need no work.
+    out: Vec<u8>
+    packed: std.bytes.Bytes
+    coding: Coding = .Plain
+}
+
+pub fn Unpacker.new() -> Unpacker { Unpacker { out: [], packed: std.bytes.Bytes.new() } }
+
+/// Unpacks `data` into `u.out`. Returns false when it is damaged or too large.
+priv fn Unpacker.decode(mut u: Unpacker, coding: Coding, data: [u8]) -> bool {
+    if coding != .Plain && coding == u.coding && std.bytes.eq(data, u.packed) { return true }
+    let good = u.unpack(coding, data)
+    u.coding = if good { coding } else { .Plain }
+    u.packed.clear()
+    if good { u.packed.push_bytes(data) }
+    good
+}
+
+priv fn Unpacker.unpack(mut u: Unpacker, coding: Coding, data: [u8]) -> bool {
+    u.out.clear()
+    let most = std.compress.deflate.Options { max_out: MAX_UNPACKED }
+    match coding {
+        .Plain => false,
+        .Gzip => (try std.compress.gzip.decompress_into(data, MAX_UNPACKED, mut u.out)).is_ok(),
+        .Zstd => (try std.compress.zstd.decompress_into(data, MAX_UNPACKED, mut u.out)).is_ok(),
+        .Brotli => (try brotli.decompress_into(data, MAX_UNPACKED, mut u.out)).is_ok(),
+        .Deflate => {
+            // By the book it comes in a zlib wrapper, but some servers leave that out.
+            if (try std.compress.deflate.inflate_zlib_into(data, most, mut u.out)).is_ok() { return true }
+            u.out.clear()
+            (try std.compress.deflate.inflate_into(data, most, mut u.out)).is_ok()
+        },
+    }
+}
+
+/// Replaces the compressed body in `kept` by what it stands for and measures that. A body that
+/// cannot be unpacked is measured as it came.
+pub fn Response.unpack(mut r: Response, f: Filter, mut kept: std.bytes.Bytes, mut u: Unpacker) {
+    let whole = kept.len() - r.head == r.size
+    let good = whole && u.decode(r.coding, kept.view_range(r.head, kept.len()))
+    if !good {
+        u.out.clear()
+        for c in kept.view_range(r.head, kept.len()) { u.out.push(c) }
+    }
+    let size = r.size
+    r.coding = .Plain
+    r.size = 0
+    r.words = 1
+    r.lines = 1
+    kept.truncate(r.head)
+    r.count(u.out, f, mut kept)
+    if !good { r.size = size }
+}

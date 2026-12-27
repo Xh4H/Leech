@@ -1,0 +1,293 @@
+namespace leech
+
+/// How many bytes of the wordlist a worker claims at a time.
+pub const CLAIM: u64 = 1024
+/// How many combinations a worker claims at a time in lockstep.
+const TURNS: u64 = 64
+/// A list's index notes where every so many words begin.
+const STRIDE: u64 = 64
+
+/// One wordlist: a range of the loaded text and the keyword it fills.
+pub struct List {
+    key: str
+    from: u64
+    to: u64
+    /// Appended to each word in turn, after the word itself.
+    exts: Vec<str>
+    /// Where word 0, `STRIDE`, 2 * `STRIDE` and so on begin. Empty until `List.index`.
+    marks: Vec<u64>
+    lines: u64 = 0
+}
+
+/// How several lists combine.
+@derive(Copy, Eq)
+pub enum Mode {
+    /// Every combination.
+    Clusterbomb
+    /// Line by line together.
+    Pitchfork
+}
+
+/// The lists of one request. The first one is read straight through by the workers, once per row,
+/// where a row picks one word from each of the others. In lockstep a row picks from all of them.
+pub struct Reading {
+    lists: Vec<List>
+    skip_comments: bool
+    lockstep: bool
+    rows: u64
+}
+
+/// One word: where it lies in the text, which extension it carries (0 for none, else its position
+/// in `List.exts` plus one) and how often it has failed.
+@derive(Copy)
+pub struct Word {
+    at: u64
+    len: u64
+    ext: u64 = 0
+    row: u64 = 0
+    tries: u64 = 0
+    /// When it was last sent, on the `std.perf.now_ns` clock.
+    sent_at: u64 = 0
+    /// Its place in the worker's `hops` plus one while it follows redirects, else 0.
+    hop: u64 = 0
+}
+
+/// A worker's place in the block it last claimed. A word belongs to the block it starts in, so
+/// workers share one atomic cursor and no two of them read the same word.
+pub struct Claim {
+    at: u64 = 0
+    end: u64 = 0
+    row: u64 = 0
+    /// The last word read, whose extensions from `last.ext + 1` on are still to come.
+    last: Word = Word { at: 0, len: 0, ext: std.u64.MAX }
+}
+
+/// Where the word in `list[from..nl]` ends, or `.None` when the line is a comment to skip.
+@inline
+priv fn word_end(list: [u8], from: u64, nl: u64, skip_comments: bool) -> Option<u64> {
+    let stop = if nl > from && list[nl - 1] == '\r' { nl - 1 } else { nl }
+    if !skip_comments { return .Some(stop) }
+    let text = from
+    while text < stop && list[text] == ' ' { text += 1 }
+    if text < stop && list[text] == '#' { return .None }
+    .Some(std.bytes.find(list, from, stop, b" #"))
+}
+
+pub fn Claim.next(mut c: Claim, list: [u8], cursor: std.sync.Atomic<u64>, how: Reading) -> Option<Word> {
+    if how.lockstep {
+        if c.at >= c.end {
+            c.at = cursor.fetch_add(TURNS, .Relaxed)
+            c.end = std.num.min(c.at + TURNS, how.rows)
+            if c.at >= how.rows { return .None }
+        }
+        c.at += 1
+        return .Some(Word { at: 0, len: 0, row: c.at - 1 })
+    }
+    if c.last.ext < how.lists[0].exts.len() {
+        c.last.ext += 1
+        return .Some(c.last)
+    }
+    let first = how.lists[0].from
+    let n = how.lists[0].to
+    // The cursor runs over the list once per row, in whole blocks.
+    let span = (n - first + CLAIM - 1) / CLAIM * CLAIM
+    loop {
+        while c.at >= c.end {
+            let turn = cursor.fetch_add(CLAIM, .Relaxed)
+            if turn >= span * how.rows { return .None }
+            c.row = turn / span
+            let from = first + turn % span
+            c.end = std.num.min(from + CLAIM, n)
+            c.at = if from == first || list[from - 1] == '\n' { from } else { std.num.min(std.bytes.find_byte(list, from, n, '\n') + 1, n) }
+        }
+        let from = c.at
+        let nl = std.bytes.find_byte(list, from, n, '\n')
+        c.at = nl + 1
+        let .Some(stop) = word_end(list, from, nl, how.skip_comments) else { continue }
+        c.last = Word { at: from, len: stop - from, row: c.row }
+        return .Some(c.last)
+    }
+}
+
+/// Counts the words and notes where they are, so they can be found by number.
+pub fn List.index(mut l: List, list: [u8], skip_comments: bool) {
+    l.marks = []
+    l.lines = 0
+    let at = l.from
+    while at < l.to {
+        let nl = std.bytes.find_byte(list, at, l.to, '\n')
+        if word_end(list, at, nl, skip_comments) is .Some(_) {
+            if l.lines % STRIDE == 0 { l.marks.push(at) }
+            l.lines += 1
+        }
+        at = nl + 1
+    }
+}
+
+/// How many words the list gives, extensions included.
+pub fn List.count(l: List) -> u64 { l.lines * (l.exts.len() + 1) }
+
+/// Appends word number `i`, extension included.
+priv fn List.put(l: List, i: u64, list: [u8], skip_comments: bool, mut out: std.bytes.Bytes) {
+    let each = l.exts.len() + 1
+    let line = i / each
+    let at = l.marks[line / STRIDE]
+    let left = line % STRIDE
+    while at < l.to {
+        let nl = std.bytes.find_byte(list, at, l.to, '\n')
+        if word_end(list, at, nl, skip_comments) is .Some(stop) {
+            if left == 0 {
+                out.push_bytes(list[at..stop])
+                break
+            }
+            left -= 1
+        }
+        at = nl + 1
+    }
+    if i % each > 0 { out.push_str(l.exts[i % each - 1]) }
+}
+
+/// The number of the word that begins at `target`, extensions left out.
+priv fn List.number(l: List, target: u64, list: [u8], skip_comments: bool) -> u64 {
+    let low: u64 = 0
+    let high = l.marks.len()
+    while high - low > 1 {
+        let mid = (low + high) / 2
+        if l.marks[mid] <= target { low = mid } else { high = mid }
+    }
+    let at = l.marks[low]
+    let n = low * STRIDE
+    while at < target {
+        let nl = std.bytes.find_byte(list, at, l.to, '\n')
+        if word_end(list, at, nl, skip_comments) is .Some(_) { n += 1 }
+        at = nl + 1
+    }
+    n
+}
+
+/// The most requests one run may add up to.
+const MAX_TOTAL: u64 = 1_000_000_000_000_000
+
+/// Combines `lists`, which must be indexed if there are several. `.None` when the combinations are
+/// too many to ever finish.
+pub fn Reading.new(move lists: Vec<List>, skip_comments: bool, mode: Mode) -> Option<Reading> {
+    let rows: u64 = 1
+    let paired = mode == .Pitchfork && lists.len() > 1
+    if paired {
+        rows = 0
+        for l in lists { rows = std.num.max(rows, l.count()) }
+        for l in lists { if l.lines == 0 { rows = 0 } }
+    } else {
+        for k in 1..lists.len() {
+            let n = lists[k].count()
+            if n > 0 && rows > MAX_TOTAL / n { return .None }
+            rows = rows * n
+        }
+        let first = std.num.max(lists[0].to - lists[0].from, CLAIM)
+        if rows > MAX_TOTAL / first { return .None }
+    }
+    .Some(Reading { lists: move lists, skip_comments: skip_comments, lockstep: paired, rows: rows })
+}
+
+/// How many requests the lists make. They must be indexed.
+pub fn Reading.total(how: Reading) -> u64 { if how.lockstep { how.rows } else { how.rows * how.lists[0].count() } }
+
+/// Which request `word` is, counting from 1 in the order ffuf goes. The lists must be indexed.
+pub fn Reading.position(how: Reading, word: Word, list: [u8]) -> u64 {
+    if how.lockstep { return word.row + 1 }
+    let first = how.lists[0]
+    word.row * first.count() + first.number(word.at, list, how.skip_comments) * (first.exts.len() + 1) + word.ext + 1
+}
+
+/// What each keyword stands for in one request. A span runs from `low` up to and without `high`.
+pub struct Values {
+    keys: Vec<str>
+    text: std.bytes.Bytes
+    spans: Vec<Range>
+    /// Where the first list's word goes in `text`. The others come before it and stay for a row.
+    tail: u64 = 0
+    row: u64 = std.u64.MAX
+}
+
+pub fn Values.new(how: Reading) -> Values {
+    let keys: Vec<str> = []
+    let spans: Vec<Range> = []
+    for l in how.lists {
+        keys.push(l.key.clone())
+        spans.push(Range { low: 0, high: 0 })
+    }
+    Values { keys: move keys, text: std.bytes.Bytes.new(), spans: move spans }
+}
+
+@inline
+pub fn Values.get(v: Values, k: u64) -> [u8] { v.text.view_range(v.spans[k].low, v.spans[k].high) }
+
+/// Sets `v` to the values of `word`.
+pub fn Word.spell(word: Word, list: [u8], how: Reading, mut v: Values) {
+    if v.row != word.row {
+        v.text.clear()
+        let left = word.row
+        for k in (if how.lockstep { 0u64 } else { 1u64 })..how.lists.len() {
+            let n = how.lists[k].count()
+            let lo = v.text.len()
+            how.lists[k].put(if how.lockstep { word.row % n } else { left % n }, list, how.skip_comments, mut v.text)
+            v.spans[k] = Range { low: lo, high: v.text.len() }
+            left = left / n
+        }
+        v.tail = v.text.len()
+        v.row = word.row
+    }
+    if how.lockstep { return }
+    v.text.truncate(v.tail)
+    v.text.push_bytes(list[word.at..word.at + word.len])
+    if word.ext > 0 { v.text.push_str(how.lists[0].exts[word.ext - 1]) }
+    v.spans[0] = Range { low: v.tail, high: v.text.len() }
+}
+
+/// The first keyword in `text[at..]`: where it is and which. The longest wins where several match.
+/// Returns `text.len()` when there is none.
+pub fn next_key(text: [u8], at: u64, keys: Vec<str>) -> (u64, u64) {
+    let hit = text.len()
+    let which: u64 = 0
+    for k in 0..keys.len() {
+        let found = std.bytes.find(text, at, text.len(), keys[k])
+        if found < hit || (found == hit && found < text.len() && keys[k].len() > keys[which].len()) {
+            hit = found
+            which = k
+        }
+    }
+    (hit, which)
+}
+
+pub fn has_key(text: str, keys: Vec<str>) -> bool { keys.any({ k => text.contains(k) }) }
+
+/// How a value is written into a text.
+@derive(Copy, Eq)
+pub enum Style {
+    Raw
+    /// Percent-encoded where a request line cannot carry the byte.
+    Url
+    /// Escaped so that a pattern takes it literally.
+    Pattern
+}
+
+/// Appends `text` with every keyword replaced by its value.
+pub fn put_values(text: [u8], v: Values, style: Style, mut out: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < text.len() {
+        let (hit, k) = next_key(text, at, v.keys)
+        out.push_bytes(text[at..hit])
+        if hit == text.len() { break }
+        match style {
+            .Raw => out.push_bytes(v.get(k)),
+            .Url => put_encoded(v.get(k), mut out),
+            .Pattern => {
+                for c in v.get(k) {
+                    if std.bytes.find_byte(b"\\.+*?()|[]{}^$", 0, 14, c) < 14 { out.push_byte('\\') }
+                    out.push_byte(c)
+                }
+            },
+        }
+        at = hit + v.keys[k].len()
+    }
+}

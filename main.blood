@@ -1,0 +1,919 @@
+namespace leech
+
+const USAGE: str = """
+    leech: a fast, small web fuzzer
+
+      leech -u http://host/FUZZ -w words.txt [options]
+
+      -u URL        http or https target, with FUZZ where the word goes (path or query)
+      -w FILE[:KEY] wordlist, one word per line (- reads stdin), for KEY instead of FUZZ
+                    (repeatable, or separated by commas)
+      -mode MODE    how several lists combine (clusterbomb)
+                    clusterbomb: every combination, pitchfork: line by line together,
+                    sniper: one list, tried at each §marked§ position in turn
+      -request FILE read the request from a file, such as one saved from Burp
+      -request-proto P        http or https, for -request (https)
+      -H 'N: V'     add a header, may hold FUZZ (repeatable)
+      -b 'N=V; M=W' add cookies, may hold FUZZ (repeatable)
+      -X METHOD     request method (GET, or POST with -d)
+      -d DATA       request body, may hold FUZZ
+      -r            follow redirects, up to 10 per word
+      -recursion    scan the directories that turn up too; -u must end in FUZZ
+      -recursion-depth N      how deep to go (0, no limit)
+      -recursion-strategy S   default: words that redirect to themselves plus /
+                              greedy: every match
+      -e .php,.bak  also try each word with these extensions
+      -ic           ignore comments in the wordlist
+      -rate N       requests per second at most (no limit)
+      -ac           learn what a miss looks like from random words, and filter it out
+      -t N          connections (40)
+      -x URL        proxy: http://host:port or socks5://host:port, with user:password@ if needed
+      -replay-proxy URL       send the matches once more, through this proxy
+      -p N          requests in flight per connection, HTTP pipelining (1)
+      -threads N    worker threads (1)
+      -k            accept any https certificate
+      -cacert FILE  trust the PEM certificates in FILE instead of the system's
+      -timeout N    seconds to wait for a reply (10)
+      -sf           stop when more than 95% of recent replies are 403 Forbidden
+      -se           stop when the target no longer answers
+      -sa           both of these, and stop when more than 20% are 429 Too Many Requests
+      -maxtime N    stop after N seconds
+      -maxtime-job N  spend at most N seconds on each directory or sniper position
+      -http2        use HTTP/2 if an https server offers it
+      -mc CODES     match status codes, such as 200,300-399 or all
+                    (200-299,301,302,307,401,403,405,500)
+      -ms, -mw, -ml N,N-N   match by size, words or lines
+      -mr REGEX     match headers and body, may hold FUZZ
+                    (-mc is off if only others are given)
+      -mmode MODE   or: any one match is enough, and: all are needed (or)
+      -fc CODES     filter out status codes
+      -fs, -fw, -fl N,N-N   filter out by size, words or lines
+      -fr REGEX     filter out by headers and body, may hold FUZZ
+      -fmode MODE   or: any one filter drops it, and: all are needed (or)
+      -o FILE       also write the matches to FILE
+      -of FORMAT    json or csv (json)
+      -od DIR       save the request and reply of every match in DIR
+      -v            show the full URL, redirect target and file of every match
+      -c            colour the matches by status
+      -s            print only the words that matched
+
+    """
+
+struct Usage {
+    why: str
+}
+
+struct Options {
+    url: str = ""
+    /// Path and keyword of each wordlist.
+    lists: Vec<(str, str)>
+    mode: Mode = .Clusterbomb
+    sniper: bool = false
+    request: str = ""
+    proto: str = "https"
+    headers: Vec<str>
+    method: str = ""
+    body: str = ""
+    conns: u64 = 40
+    depth: u64 = 1
+    threads: u64 = 1
+    timeout: u64 = 10
+    cacert: str = ""
+    insecure: bool = false
+    rate: u64 = 0
+    proxy: Option<Proxy>
+    stop_forbidden: bool = false
+    stop_failing: bool = false
+    stop_busy: bool = false
+    max_job_seconds: u64 = 0
+    h2: bool = false
+    max_seconds: u64 = 0
+    replay: Option<Proxy>
+    follow: bool = false
+    recursion: Recursion = .Off
+    max_depth: u64 = 0
+    calibrate: bool = false
+    exts: Vec<str>
+    skip_comments: bool = false
+    matching: Tests
+    dropping: Tests
+    output: str = ""
+    format: Format = .Json
+    command: str
+    silent: bool = false
+    verbose: bool = false
+    colours: bool = false
+    dir: str = ""
+}
+
+priv fn number(flag: str, text: str, low: u64, high: u64) -> u64 fails { Usage } {
+    let n = std.num.parse_u64(text) ?? (high + 1)
+    if n < low || n > high { fail Usage { why: "$flag needs a number from $low to $high" } }
+    n
+}
+
+/// Reads a choice between two words. True for the second.
+priv fn one_of(flag: str, text: str, choices: (str, str)) -> bool fails { Usage } {
+    let (first, second) = choices
+    if text != first && text != second { fail Usage { why: "$flag takes $first or $second" } }
+    text == second
+}
+
+const MAX_COUNT: u64 = 1_000_000_000_000
+
+/// Reads a number or a range such as `10-20`.
+priv fn range(flag: str, text: str, most: u64) -> Range fails { Usage } {
+    let dash = text.find("-") ?? text.len()
+    let low = number(flag, text[0..dash], 0, most)?
+    Range { low: low, high: if dash == text.len() { low } else { number(flag, text[dash + 1..], low, most)? } }
+}
+
+priv fn ranges(flag: str, text: str) -> Vec<Range> fails { Usage } {
+    let out: Vec<Range> = []
+    for part in text.split(",") { out.push(range(flag, part, MAX_COUNT)?) }
+    out
+}
+
+priv fn pattern(flag: str, text: str, keys: Vec<str>) -> Option<Pattern> fails { Usage } {
+    if text.is_empty() { return .None }
+    try { .Some(Pattern.compile(text, keys)?) } catch { regex.Refused { why, .. } => fail Usage { why: "$flag cannot use that pattern: $why" } }
+}
+
+/// Turns on `codes[c]` for every code in a list such as `200,300-399` or `all`.
+priv fn mark(mut codes: Vec<bool>, flag: str, text: str) fails { Usage } {
+    if text == "all" {
+        for c in 0..codes.len() { codes[c] = true }
+        return
+    }
+    for part in text.split(",") {
+        let r = range(flag, part, 999)?
+        for c in r.low..r.high + 1 { codes[c] = true }
+    }
+}
+
+priv fn proxy_of(flag: str, url: str) -> Proxy fails { Usage } {
+    try { Proxy.parse(url)? } catch { BadRequest { why } => fail Usage { why: "$flag: $why" } }
+}
+
+priv fn parse(args: Vec<str>) -> Options fails { Usage } {
+    let o = Options {
+        headers: [],
+        lists: [],
+        exts: [],
+        proxy: .None,
+        replay: .None,
+        matching: Tests.new(),
+        dropping: Tests.new(),
+        command: "leech ${std.text.join(args, " ")}",
+    }
+    let match_codes: str = ""
+    // As in ffuf, any other matcher takes the place of the default status codes.
+    let match_other = false
+    let filter_codes: str = ""
+    let cookies: Vec<str> = []
+    let recursing = false
+    let match_text: str = ""
+    let drop_text: str = ""
+    let greedy = false
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "-s" {
+            o.silent = true
+            continue
+        }
+        if flag == "-v" {
+            o.verbose = true
+            continue
+        }
+        if flag == "-http2" {
+            o.h2 = true
+            continue
+        }
+        if flag == "-c" {
+            o.colours = true
+            continue
+        }
+        if flag == "-ic" {
+            o.skip_comments = true
+            continue
+        }
+        if flag == "-ac" {
+            o.calibrate = true
+            continue
+        }
+        if flag == "-r" {
+            o.follow = true
+            continue
+        }
+        if flag == "-recursion" {
+            recursing = true
+            continue
+        }
+        if flag == "-sf" {
+            o.stop_forbidden = true
+            continue
+        }
+        if flag == "-se" {
+            o.stop_failing = true
+            continue
+        }
+        if flag == "-sa" {
+            o.stop_forbidden = true
+            o.stop_failing = true
+            o.stop_busy = true
+            continue
+        }
+        if flag == "-k" {
+            o.insecure = true
+            continue
+        }
+        if i == args.len() { fail Usage { why: "unknown flag or missing value: $flag" } }
+        let v = args[i].clone()
+        i += 1
+        match flag {
+            "-u" => { o.url = v },
+            "-w" => {
+                for one in v.split(",") {
+                    let colon = one.find(":") ?? one.len()
+                    let key: str = if colon == one.len() { "FUZZ" } else { one[colon + 1..].clone() }
+                    if key.is_empty() || colon == 0 { fail Usage { why: "-w takes FILE or FILE:KEYWORD" } }
+                    if o.lists.any({ l => l.1 == key }) { fail Usage { why: "two wordlists for $key: name them, as in -w users.txt:USER -w passwords.txt:PASS" } }
+                    if one[0..colon] == "-" && o.lists.any({ l => l.0 == "-" }) { fail Usage { why: "only one wordlist can come from stdin" } }
+                    o.lists.push((one[0..colon].clone(), key))
+                }
+            },
+            "-mode" => {
+                if v != "clusterbomb" && v != "pitchfork" && v != "sniper" { fail Usage { why: "-mode takes clusterbomb, pitchfork or sniper" } }
+                o.mode = if v == "pitchfork" { .Pitchfork } else { .Clusterbomb }
+                o.sniper = v == "sniper"
+            },
+            "-request" => { o.request = v },
+            "-request-proto" => {
+                if v != "http" && v != "https" { fail Usage { why: "-request-proto takes http or https" } }
+                o.proto = v
+            },
+            "-x" => { o.proxy = .Some(proxy_of(flag, v)?) },
+            "-replay-proxy" => { o.replay = .Some(proxy_of(flag, v)?) },
+            "-maxtime-job" => { o.max_job_seconds = number(flag, v, 1, 100_000_000)? },
+            "-maxtime" => { o.max_seconds = number(flag, v, 1, 100_000_000)? },
+            "-H" => o.headers.push(v),
+            "-b" => cookies.push(v),
+            "-recursion-depth" => { o.max_depth = number(flag, v, 0, 1000)? },
+            "-recursion-strategy" => { greedy = one_of(flag, v, ("default", "greedy"))? },
+            "-mmode" => { o.matching.every = one_of(flag, v, ("or", "and"))? },
+            "-fmode" => { o.dropping.every = one_of(flag, v, ("or", "and"))? },
+            "-X" => { o.method = v },
+            "-d" => { o.body = v },
+            "-e" => { o.exts = v.split(",") },
+            "-rate" => { o.rate = number(flag, v, 1, 100_000_000)? },
+            "-t" => { o.conns = number(flag, v, 1, 65536)? },
+            "-p" => { o.depth = number(flag, v, 1, 256)? },
+            "-threads" => { o.threads = number(flag, v, 1, 256)? },
+            "-timeout" => { o.timeout = number(flag, v, 1, 3600)? },
+            "-cacert" => { o.cacert = v },
+            "-mc" => { match_codes = v },
+            "-fc" => { filter_codes = v },
+            "-fs" => { o.dropping.sizes = ranges(flag, v)? },
+            "-fw" => { o.dropping.words = ranges(flag, v)? },
+            "-fl" => { o.dropping.lines = ranges(flag, v)? },
+            "-fr" => { drop_text = v },
+            "-ms" => {
+                o.matching.sizes = ranges(flag, v)?
+                match_other = true
+            },
+            "-mw" => {
+                o.matching.words = ranges(flag, v)?
+                match_other = true
+            },
+            "-ml" => {
+                o.matching.lines = ranges(flag, v)?
+                match_other = true
+            },
+            "-mr" => {
+                match_text = v
+                match_other = true
+            },
+            "-o" => { o.output = v },
+            "-od" => { o.dir = v },
+            "-of" => { o.format = if v == "json" { .Json } else if v == "csv" { .Csv } else { fail Usage { why: "-of takes json or csv" } } },
+            _ => fail Usage { why: "unknown flag: $flag" },
+        }
+    }
+    if (o.url.is_empty() && o.request.is_empty()) || o.lists.is_empty() { fail Usage { why: "-w and either -u or -request are required" } }
+    if o.sniper && (o.lists.len() > 1 || o.lists[0].1 != "FUZZ") { fail Usage { why: "sniper mode takes one wordlist, without a keyword" } }
+    let keys: Vec<str> = []
+    for l in o.lists { keys.push(l.1.clone()) }
+    o.matching.pattern = pattern("-mr", match_text, keys)?
+    o.dropping.pattern = pattern("-fr", drop_text, keys)?
+    if !cookies.is_empty() { o.headers.push("Cookie: ${std.text.join(cookies, "; ")}") }
+    if recursing {
+        o.recursion = if greedy { .Greedy } else { .Directories }
+    }
+    if o.insecure && !o.cacert.is_empty() { fail Usage { why: "use either -k or -cacert" } }
+    if match_codes.is_empty() && !match_other { match_codes = "200-299,301,302,307,401,403,405,500" }
+    if !match_codes.is_empty() { mark(mut o.matching.codes, "-mc", match_codes)? }
+    if !filter_codes.is_empty() { mark(mut o.dropping.codes, "-fc", filter_codes)? }
+    o
+}
+
+/// The certificates an https target must chain to.
+priv fn trusted(o: Options) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Usage } {
+    if o.insecure { return tls.TrustStore.unchecked() }
+    try {
+        if o.cacert.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(std.sys.Fs.read(o.cacert)?)? }
+    } catch { _ => fail Usage { why: if o.cacert.is_empty() { "cannot load the system certificates" } else { "cannot read certificates from ${o.cacert}" } } }
+}
+
+/// Runs one handshake on `fd`, so a TLS problem is one clear error and not a failure per word.
+/// Returns whether the server picked HTTP/2.
+priv fn try_handshake(fd: std.os.Fd, name: tls.ServerName, roots: std.sync.Shared<tls.TrustStore>, old: bool, protocols: Vec<str>) -> bool needs { std.sys.Clock, std.sys.Net, std.sys.Random } fails { tls.Error, std.sys.IoError } {
+    let .Some(seed) = fresh_seed() else { fail std.sys.io(.Invalid, "random") }
+    let client = client_of(name, roots, protocols)
+    defer client.close()
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    if old {
+        let .Some(secret) = fresh_seed() else { fail std.sys.io(.Invalid, "random") }
+        let wire = std.bytes.Bytes.new()
+        let t = Tls12.new(name, seed, secret, std.sys.Clock.wall(), protocols, mut tx)
+        while !t.ready() {
+            let n = try {
+                std.sys.Net.send(fd, tx)?
+                tx.clear()
+                std.sys.Net.recv_upto(fd, mut wire, 65536)?
+            } catch { std.sys.IoError { .. } => 0 }
+            if n == 0 || t.open(roots, mut wire, mut rx, mut tx)? { fail tls.Error.Truncated { at: .ServerHello } }
+        }
+        return t.protocol == "h2"
+    }
+    loop (hs: tls.TlsHandshake = client.handshake(seed, std.sys.Clock.wall())) {
+        match move hs.step(mut rx, mut tx)? {
+            .Established { session, peer } => {
+                session.abort()
+                break peer.alpn is .Some(p) && p == "h2"
+            },
+            .NeedMore(hs) => {
+                let n = try {
+                    std.sys.Net.send(fd, tx)?
+                    tx.clear()
+                    std.sys.Net.recv_upto(fd, mut rx, 65536)?
+                } catch { std.sys.IoError { .. } => 0 }
+                if n == 0 { fail tls.Error.Truncated { at: hs.abort() } }
+                continue(hs)
+            },
+        }
+    }
+}
+
+priv fn tls_problem(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => "its certificate is not trusted ($fault). Use -k to accept it anyway, or pass the certificate or its CA with -cacert",
+        .Alert { code, .. } => if code == 70 || code == 40 { "it accepts none of the TLS versions and ciphers leech speaks (TLS 1.3, and 1.2 with ECDHE and AES-GCM or ChaCha20)" } else { "it answered with TLS alert $code" },
+        .Protocol { rule, .. } => if rule is .VersionDowngrade { "it only speaks TLS versions older than 1.2" } else { "it broke a TLS rule ($rule)" },
+        _ => "it closed the connection during the TLS handshake",
+    }
+}
+
+/// Whether a failed TLS 1.3 handshake can mean that the server only has TLS 1.2. Some of those
+/// just hang up.
+priv fn may_be_old(e: tls.Error) -> bool {
+    match e {
+        .Cert { .. } => false,
+        .Protocol { rule, .. } => rule is .VersionDowngrade,
+        _ => true,
+    }
+}
+
+/// Has the proxy open the way to `origin` on `fd`. Returns what is wrong if it does not.
+priv fn ask_through(fd: std.os.Fd, p: Proxy, origin: Origin) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let ask: Ask = .Start
+    loop {
+        match p.step(origin, mut ask, mut rx, mut tx) {
+            .Up => return .None,
+            .Refused(why) => return .Some(why),
+            .More => {},
+        }
+        std.sys.Net.send(fd, tx)?
+        tx.clear()
+        if std.sys.Net.recv_upto(fd, mut rx, 65536)? == 0 { return .Some("it closed the connection") }
+    }
+}
+
+/// The first address of `origin`, or of `proxy` on the way there, that accepts a connection. A dead
+/// target fails at once that way.
+priv fn reach(origin: Origin, o: Options, proxy: Option<Proxy>, roots: std.sync.Shared<tls.TrustStore>) -> Way needs { std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { Usage } {
+    let host = origin.host.clone()
+    let (dialed, port) = if proxy is .Some(p) { (p.host.clone(), p.port) } else { (host.clone(), origin.port) }
+    let name = tls_name(origin)?
+    let addrs = try {
+        std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(dialed)?, port)?
+    } catch {
+        _ => fail Usage { why: "cannot resolve $dialed" },
+    }
+    for a in addrs {
+        for old in [false, true] {
+            let up: Option<std.os.Fd> = try {
+                .Some(std.sys.Net.connect(a, .Some(std.os.Timespec { sec: o.timeout.to_i64(), nsec: 0 }))?)
+            } catch { std.sys.IoError { .. } => .None }
+            let .Some(fd) = up else { break }
+            defer std.sys.Net.close_quiet(move fd)
+            if proxy is .Some(p) && p.tunnels(origin) {
+                let wrong = try {
+                    with_timeout(std.time.seconds(o.timeout.to_i64())) { ask_through(fd, p, origin)? }
+                } catch {
+                    std.tasks.Timeout {} => .Some("it did not answer in time"),
+                    std.sys.IoError { .. } => .Some("the connection broke"),
+                }
+                if wrong is .Some(why) { fail Usage { why: "cannot use the proxy $dialed:$port: $why" } }
+            }
+            let .Some(n) = name else { return Way { addr: a } }
+            let offer: Vec<str> = if o.h2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
+            let shaken: Result<bool, tls.Error> = try {
+                with_timeout(std.time.seconds(o.timeout.to_i64())) { .Ok(try_handshake(fd, n, roots, old, offer)?) }
+            } catch {
+                std.tasks.Timeout {} => fail Usage { why: "the TLS handshake with $host timed out" },
+                std.sys.IoError { .. } => .Err(tls.Error.Truncated { at: .ServerHello }),
+                e => .Err(e),
+            }
+            match shaken {
+                .Ok(h2) => return Way { addr: a, old_tls: old, h2: h2 },
+                .Err(e) => if old || !may_be_old(e) { fail Usage { why: "cannot use $host: ${tls_problem(e)}" } },
+            }
+        }
+    }
+    fail Usage { why: "cannot connect to ${if proxy is .Some(_) { "the proxy " } else { "" }}$dialed:$port" }
+}
+
+priv fn load(path: str) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
+    try {
+        if path == "-" {
+            std.ReadMap.from_bytes(std.sys.Stdio.read_all_bytes(std.u64.MAX)?)
+        } else {
+            std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        }
+    } catch {
+        std.sys.IoError { .. } => fail Usage { why: "cannot read wordlist $path" },
+    }
+}
+
+/// The request to send: from the file if there is one, with what other flags say on top.
+priv fn request(o: Options) -> Spec needs { std.sys.Fs } fails { Usage } {
+    if o.request.is_empty() {
+        let method: str = if !o.method.is_empty() { o.method.clone() } else if o.body.is_empty() { "GET" } else { "POST" }
+        return Spec { url: o.url.clone(), method: method, headers: o.headers.clone(), body: o.body.clone() }
+    }
+    let text = try { std.sys.Fs.read_text(o.request)? } catch {
+        std.sys.IoError { .. } => fail Usage { why: "cannot read request file ${o.request}" },
+        std.Malformed { .. } => fail Usage { why: "request file ${o.request} is not UTF-8 text" },
+    }
+    let s = try { Spec.from_raw(text, o.proto)? } catch { BadRequest { why } => fail Usage { why } }
+    if !o.url.is_empty() { s.url = o.url.clone() }
+    if !o.method.is_empty() { s.method = o.method.clone() }
+    if !o.body.is_empty() { s.body = o.body.clone() }
+    let headers: Vec<str> = []
+    for h in s.headers { if !o.headers.any({ mine => header_is(mine, h[0..h.find(":") ?? h.len()]) }) { headers.push(h.clone()) } }
+    headers.append_cloned(o.headers)
+    s.headers = headers
+    s
+}
+
+/// `proxy` is the one the requests will go through.
+priv fn compiled(b: Base, proxy: Option<Proxy>) -> Template fails { Usage } {
+    let keys: Vec<str> = []
+    for l in b.reading.lists { keys.push(l.key.clone()) }
+    let via: Option<str> = if proxy is .Some(p) && p.kind == .Http { .Some(p.login()) } else { .None }
+    try { b.spec.compile(keys, via)? } catch { BadRequest { why } => fail Usage { why } }
+}
+
+/// `spec` with the lists whose keywords it holds.
+priv fn base_of(o: Options, move spec: Spec, lists: Vec<List>, depth: u64) -> Base fails { Usage } {
+    let used: Vec<List> = []
+    for l in lists { if spec.uses(l.key) { used.push(l.clone()) } }
+    if used.is_empty() { fail Usage { why: "put ${lists[0].key} in the URL, a header or the body" } }
+    let .Some(reading) = Reading.new(move used, o.skip_comments, o.mode) else { fail Usage { why: "the wordlists have too many combinations. Use -mode pitchfork or shorter lists" } }
+    Base { spec: move spec, reading: reading, depth: depth }
+}
+
+priv fn run(o: Options) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    let given = request(o)?
+    let specs: Vec<Spec> = []
+    if o.sniper {
+        if given.uses("FUZZ") { fail Usage { why: "sniper mode uses §...§ instead of FUZZ" } }
+        specs = try { given.spread()? } catch { BadRequest { why } => fail Usage { why } }
+    } else {
+        specs.push(given.clone())
+    }
+    if o.recursion != .Off && (!given.url.ends_with("FUZZ") || !o.lists.any({ l => l.1 == "FUZZ" })) { fail Usage { why: "with -recursion the URL has to end in FUZZ" } }
+    // Lists nobody refers to are left out, as in ffuf.
+    let wanted: Vec<(str, str)> = []
+    for l in o.lists {
+        if specs[0].uses(l.1) {
+            wanted.push(l.clone())
+        } else if o.lists.len() > 1 {
+            std.sys.Stdio.eprintln("leech: ${l.1} is not in the request, so ${l.0} is not used")
+        }
+    }
+    let (map, lists) = load_all(o, if wanted.is_empty() { o.lists.clone() } else { wanted })?
+    let done = try launch(o, specs, map.view_of(), lists)
+    map.close() ?? ()
+    match done {
+        .Ok(finished) => finished,
+        .Err(e) => fail Usage { why: e.why },
+    }
+}
+
+/// Reads the wordlists into one text. A single one is mapped and not copied.
+priv fn load_all(o: Options, wanted: Vec<(str, str)>) -> (std.ReadMap, Vec<List>) needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
+    let lists: Vec<List> = []
+    let map = load(wanted[0].0)?
+    if wanted.len() > 1 {
+        let text = std.bytes.Bytes.new()
+        text.push_bytes(map.view_of())
+        map.close() ?? ()
+        lists.push(list_of(o, wanted[0].1, 0, text.len()))
+        for k in 1..wanted.len() {
+            let from = text.len()
+            let next = load(wanted[k].0)?
+            text.push_bytes(next.view_of())
+            next.close() ?? ()
+            lists.push(list_of(o, wanted[k].1, from, text.len()))
+        }
+        map = std.ReadMap.from_bytes(move text)
+    } else {
+        lists.push(list_of(o, wanted[0].1, 0, map.len()))
+    }
+    // Finding words by number takes an index, which a plain run does without.
+    if wanted.len() > 1 || !o.output.is_empty() || (!o.silent && std.sys.Stdio.is_tty(2)) {
+        for k in 0..lists.len() { lists[k].index(map.view_of(), o.skip_comments) }
+    }
+    (map, lists)
+}
+
+priv fn list_of(o: Options, key: str, from: u64, to: u64) -> List {
+    List { key: key.clone(), from: from, to: to, exts: if key == "FUZZ" { o.exts.clone() } else { [] }, marks: [] }
+}
+
+/// Loads the certificates if the target needs them and starts the scan.
+priv fn launch(o: Options, specs: Vec<Spec>, list: [u8], lists: Vec<List>) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    let bases: Vec<Base> = []
+    for s in specs { bases.push(base_of(o, s.clone(), lists, 0)?) }
+    let template = compiled(bases[0], o.proxy)?
+    let roots = std.sync.Shared.new(if template.secure { trusted(o)? } else { tls.TrustStore.new() })
+    let done = try scan(o, move template, bases, list, lists, roots)
+    std.sync.Shared.release(move roots)
+    match done {
+        .Ok(finished) => finished,
+        .Err(e) => fail Usage { why: e.why },
+    }
+}
+
+/// The name a TLS server has to prove, or `.None` for plain http.
+priv fn tls_name(origin: Origin) -> Option<tls.ServerName> fails { Usage } {
+    if !origin.secure { return .None }
+    try { .Some(tls.ServerName.parse(origin.host)?) } catch { tls.BadServerName {} => fail Usage { why: "${origin.host} is not a valid TLS name" } }
+}
+
+/// Runs `job` over `list` on `threads` workers.
+priv fn crew(job: Job, list: [u8], mut board: Board, threads: u64, roots: std.sync.Shared<tls.TrustStore>) -> Report needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    let name = tls_name(job.origin)?
+    let gate = std.sync.Mutex.new(board.clone())
+    let done: Vec<Option<Report>> = std.tasks.for_n_bounded(threads, threads) { k =>
+        {
+            let client: Option<Caller> = if name is .Some(n) { .Some(caller_of(n, roots, job.way.h2)) } else { .None }
+            let report: Option<Report> = try { .Some(work(job, list, client, gate, k, threads)?) } catch { std.sys.IoError { .. } => .None }
+            if move client is .Some(c) { c.end() }
+            report
+        }
+    }
+    board = std.sync.Mutex.into_inner(move gate)
+    let all = Report.new()
+    for r in move done {
+        if move r is .Some(r) { all.add(move r) } else { all.broke = true }
+    }
+    all
+}
+
+/// Runs `job` over `list`, then follows the redirects that led to other servers, one server at a
+/// time.
+priv fn pass(o: Options, mut job: Job, list: [u8], mut board: Board, threads: u64, roots: std.sync.Shared<tls.TrustStore>) -> Report needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    let all = crew(job, list, mut board, threads, roots)?
+    if all.away.is_empty() { return all }
+    if job.template.secure {
+        chase(o, mut job, list, mut board, threads, roots, mut all)
+    } else {
+        // Loading the certificates takes a moment, so an http target only pays for it here.
+        let loaded = std.sync.Shared.new(trusted(o)?)
+        chase(o, mut job, list, mut board, threads, loaded, mut all)
+        std.sync.Shared.release(move loaded)
+    }
+    all
+}
+
+/// Follows `all.away` server by server until every word has its last reply.
+priv fn chase(o: Options, mut job: Job, list: [u8], mut board: Board, threads: u64, roots: std.sync.Shared<tls.TrustStore>, mut all: Report) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } {
+    let way = job.way
+    while !all.away.is_empty() && !all.broke && !job.stop.load(.Relaxed) {
+        let waiting = std.mem.replace(mut all.away, [])
+        job.origin = waiting[0].hop.place.origin.clone()
+        job.seeds = []
+        for a in waiting { if a.hop.place.origin.same(job.origin) { job.seeds.push(a.clone()) } else { all.away.push(a.clone()) } }
+        try {
+            job.aim(reach(job.origin, o, o.proxy, roots)?)
+            all.add(crew(job, list, mut board, threads, roots)?)
+        } catch { Usage { why } => {
+            all.stats.failed += job.seeds.len()
+            board.done += job.seeds.len()
+            board.failed += job.seeds.len()
+            if !job.silent { std.sys.Stdio.eprintln("${if job.live { CLEAR_LINE } else { "" }}redirect not followed for ${job.seeds.len()} words: $why") }
+        } }
+    }
+    job.origin = job.template.origin()
+    job.aim(way)
+    job.seeds = []
+}
+
+/// The calibration words, in ffuf's three groups of two.
+priv const PROBE_GROUPS: u64 = 3
+priv fn probe_words() -> std.bytes.Bytes needs { std.sys.Random } fails { Usage } {
+    let out = std.bytes.Bytes.new()
+    for prefix in ["admin", ".htaccess", ""] {
+        for size in [16u64, 8u64] {
+            out.push_str(prefix)
+            let noise = try { std.sys.Random.bytes(size)? } catch { std.os.Errno { .. } => fail Usage { why: "no random numbers for -ac" } }
+            for b in noise { out.push_byte('a' + b % 26) }
+            out.push_byte('\n')
+        }
+    }
+    out
+}
+
+/// Connects to the target and sets the job up.
+priv fn scan(o: Options, move template: Template, move bases: Vec<Base>, list: [u8], lists: Vec<List>, roots: std.sync.Shared<tls.TrustStore>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    let way = reach(template.origin(), o, o.proxy, roots)?
+    if o.replay is .Some(_) { reach(template.origin(), o, o.replay, roots)? }
+    if !o.output.is_empty() { check_output(o.output)? }
+    if !o.dir.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(o.dir)?
+        } catch { std.sys.IoError { .. } => fail Usage { why: "cannot create ${o.dir}" } }
+    }
+    let room = std.os.nofile_soft_limit()
+    let conns = std.num.min(o.conns, if room > 64 { room - 32 } else { 32 })
+    let threads = std.num.min(o.threads, conns)
+    let job = Job {
+        origin: template.origin(),
+        template: move template,
+        filter: Filter.new(o.matching.clone(), o.dropping.clone(), Peek { hits: !o.output.is_empty() || o.verbose, bodies: !o.dir.is_empty(), redirects: o.follow || o.recursion == .Directories }),
+        follow: o.follow,
+        recursion: o.recursion,
+        seeds: [],
+        again: [],
+        way: way,
+        proxy: o.proxy.clone(),
+        wary: o.stop_forbidden || o.stop_failing,
+        conns: 0,
+        depth: 0,
+        most_conns: (conns + threads - 1) / threads,
+        most_depth: o.depth,
+        timeout_ns: o.timeout * 1_000_000_000,
+        silent: o.silent,
+        verbose: o.verbose,
+        colours: o.colours,
+        keep_files: !o.dir.is_empty(),
+        dir: o.dir.clone(),
+        gap_ns: if o.rate > 0 { 1_000_000_000 * threads / o.rate } else { 0 },
+        reading: bases[0].reading.clone(),
+        saving: !o.output.is_empty() || o.replay is .Some(_),
+        live: !o.silent && std.sys.Stdio.is_tty(2),
+        stop_fd: -1,
+        stop: std.sync.Atomic.new(false),
+        cursor: std.sync.Atomic.new(0u64),
+    }
+    job.aim(way)
+    if o.h2 && !way.h2 && !o.silent { std.sys.Stdio.eprintln("leech: ${if job.origin.secure { "the server does not offer HTTP/2" } else { "HTTP/2 needs https" }}, so this uses HTTP/1.1") }
+    fuzz(o, mut job, move bases, list, lists, threads, roots)?
+}
+
+/// Sends the calibration words and adds what their replies share to the filter.
+priv fn calibrate(o: Options, mut job: Job, list: [u8], roots: std.sync.Shared<tls.TrustStore>) needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    let words = probe_words()?
+    let end = words.len()
+    // FUZZ gets the random words and other keywords keep their first value, as in ffuf. Without
+    // FUZZ every keyword gets them.
+    let has_fuzz = job.reading.lists.any({ l => l.key == "FUZZ" })
+    let probes: Vec<List> = []
+    let firsts = Values.new(job.reading)
+    let claim = Claim {}
+    if claim.next(list, std.sync.Atomic.new(0u64), job.reading) is .Some(w) { w.spell(list, job.reading, mut firsts) }
+    for k in 0..job.reading.lists.len() {
+        let key = job.reading.lists[k].key.clone()
+        if !has_fuzz || key == "FUZZ" {
+            probes.push(List { key: key, from: 0, to: end, exts: [], marks: [] })
+        } else {
+            let from = words.len()
+            words.push_bytes(firsts.get(k))
+            words.push_byte('\n')
+            probes.push(List { key: key, from: from, to: words.len(), exts: [], marks: [] })
+        }
+    }
+    for k in 0..probes.len() { probes[k].index(words, false) }
+    job.probing = true
+    let reading = std.mem.replace(mut job.reading, Reading { lists: probes, skip_comments: false, lockstep: true, rows: PROBE_GROUPS * 2 })
+    let board = Board { live: false, total: 0, began: 0 }
+    let report = pass(o, mut job, words, mut board, 1, roots)?
+    if report.broke { fail Usage { why: "a worker stopped early during -ac" } }
+    for g in 0..PROBE_GROUPS {
+        let group: Vec<Response> = []
+        for p in report.hits { if p.word.row / 2 == g { group.push(p.reply) } }
+        let learned = job.filter.learn(group)
+        if !learned.is_empty() && !job.silent { std.sys.Stdio.eprintln("-ac: filtering out $learned") }
+    }
+    job.probing = false
+    job.reading = move reading
+    job.cursor = std.sync.Atomic.new(0u64)
+}
+
+/// Calibrates if asked to, runs the wordlist, then again for each directory if recursing, and
+/// reports the totals. Returns the exit code.
+priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists: Vec<List>, threads: u64, roots: std.sync.Shared<tls.TrustStore>) -> u8 needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    if o.calibrate { calibrate(o, mut job, list, roots)? }
+    let began = std.perf.now_ns()
+    let board = Board {
+        live: job.live,
+        total: 0,
+        began: began,
+        stop_forbidden: o.stop_forbidden,
+        stop_busy: o.stop_busy,
+        until: if o.max_seconds > 0 { began + o.max_seconds * 1_000_000_000 } else { 0 },
+        // Every connection has failed twice over, as in ffuf.
+        stop_failing: if o.stop_failing { std.num.max(2 * threads * job.most_conns, 50) } else { 0 },
+    }
+    let at = std.sys.Clock.wall()
+    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => fail Usage { why: "cannot watch for Ctrl-C" } }
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { job.stop_fd = fd.raw_fd() }
+    let done = try sweep(o, mut job, mut bases, list, lists, mut board, threads, roots)
+    std.sys.Signals.close(move signals) ?? ()
+    let all = match done {
+        .Ok(found) => found,
+        .Err(e) => fail Usage { why: e.why },
+    }
+    let ns = std.perf.now_ns() - began
+    if job.live { std.sys.Stdio.write_err_bytes(CLEAR_LINE) ?? () }
+    let finished = !job.stop.load(.Relaxed)
+    let sum = all.stats
+    if !o.output.is_empty() {
+        let keys: Vec<str> = []
+        for l in lists { keys.push(l.key.clone()) }
+        let file = written(Run { command: o.command.clone(), bases: move bases, keys: keys, at: at }, o.format, mut all.hits, list)
+        try { std.sys.Fs.write(o.output, file.into_vec())? } catch { std.sys.IoError { .. } => fail Usage { why: "cannot write ${o.output}" } }
+    }
+    if !o.silent || sum.failed > 0 {
+        let rate = sum.replies * 1_000_000 / (ns / 1000 + 1)
+        std.sys.Stdio.eprintln("${sum.replies} replies in ${ns / 1_000_000} ms ($rate/s), ${sum.hits} hits, ${sum.failed} words failed")
+    }
+    if all.broke { fail Usage { why: "a worker stopped early, so the results are incomplete" } }
+    match board.halt {
+        .Forbidden => {
+            std.sys.Stdio.eprintln("leech: stopped by -sf: more than 95% of recent replies were 403 Forbidden")
+            return 1
+        },
+        .Failing => {
+            std.sys.Stdio.eprintln("leech: stopped by -se: the last ${board.failing} tries all failed")
+            return 1
+        },
+        .Busy => {
+            std.sys.Stdio.eprintln("leech: stopped by -sa: more than 20% of recent replies were 429 Too Many Requests")
+            return 1
+        },
+        .Time => {
+            std.sys.Stdio.eprintln("leech: stopped by -maxtime after ${o.max_seconds} s")
+            return 1
+        },
+        .No | .JobTime => {},
+    }
+    if finished { return 0 }
+    std.sys.Stdio.eprintln("leech: stopped before the end of the wordlist")
+    130
+}
+
+/// Sends the requests behind `hits` once more, through -replay-proxy, and leaves `job` as it was.
+priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8], threads: u64, roots: std.sync.Shared<tls.TrustStore>) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    let clear: str = if job.live { CLEAR_LINE } else { "" }
+    let found: Option<Way> = try { .Some(reach(job.origin, o, o.replay, roots)?) } catch { Usage { why } => {
+        std.sys.Stdio.eprintln("${clear}leech: ${hits.len()} matches not replayed: $why")
+        .None
+    } }
+    let .Some(there) = found else { return }
+    let stopped = job.stop.load(.Relaxed)
+    let way = job.way
+    job.aim(there)
+    let proxy = std.mem.replace(mut job.proxy, o.replay.clone())
+    let template = std.mem.replace(mut job.template, compiled(base, o.replay)?)
+    let (follow, wary) = (job.follow, job.wary)
+    // Every request shows up as it was first sent, one at a time per connection.
+    job.depth = 1
+    job.follow = false
+    job.wary = false
+    job.probing = true
+    job.stop.store(false, .Relaxed)
+    // The wordlist itself is spent.
+    job.cursor.store(1 << 62, .Relaxed)
+    for h in hits { job.again.push(h.word) }
+    let sent = try crew(job, list, mut Board { live: false, total: 0, began: 0 }, threads, roots)
+    job.again = []
+    job.probing = false
+    job.wary = wary
+    job.follow = follow
+    job.template = move template
+    job.proxy = move proxy
+    job.aim(way)
+    if stopped { job.stop.store(true, .Relaxed) }
+    match sent {
+        .Ok(r) => if r.stats.replies < hits.len() {
+            std.sys.Stdio.eprintln("${clear}leech: ${hits.len() - r.stats.replies} of ${hits.len()} matches did not get through the replay proxy")
+        },
+        .Err(e) => fail Usage { why: e.why },
+    }
+}
+
+/// Runs the wordlists through every request in `bases`, adding the directories that recursion finds.
+priv fn sweep(o: Options, mut job: Job, mut bases: Vec<Base>, list: [u8], lists: Vec<List>, mut board: Board, threads: u64, roots: std.sync.Shared<tls.TrustStore>) -> Report needs { std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.os.Libc, std.tasks.Tasks } fails { Usage } {
+    let clear: str = if job.live { CLEAR_LINE } else { "" }
+    let known: std.Set<str> = std.Set.new()
+    let all = Report.new()
+    let too_deep: u64 = 0
+    let b: u64 = 0
+    while b < bases.len() && !all.broke && !job.stop.load(.Relaxed) {
+        let depth = bases[b].depth
+        if b > 0 {
+            job.template = compiled(bases[b], o.proxy)?
+            job.reading = bases[b].reading.clone()
+            job.cursor.store(0, .Relaxed)
+        }
+        if !job.silent && o.sniper {
+            std.sys.Stdio.eprintln("${clear}position ${b + 1} of ${bases.len()}")
+        } else if !job.silent && b > 0 {
+            std.sys.Stdio.eprintln("${clear}scanning ${bases[b].spec.url}")
+        }
+        if job.live { board.total += job.reading.total() }
+        if o.max_job_seconds > 0 { board.job_until = std.perf.now_ns() + o.max_job_seconds * 1_000_000_000 }
+        let found = pass(o, mut job, list, mut board, threads, roots)?
+        for k in 0..found.hits.len() { found.hits[k].base = b }
+        if board.halt == .JobTime {
+            board.halt = .No
+            job.stop.store(false, .Relaxed)
+            board.total = board.done
+            if !job.silent { std.sys.Stdio.eprintln("${clear}leech: ${bases[b].spec.url} was cut short by -maxtime-job after ${o.max_job_seconds} s") }
+        }
+        // Not after Ctrl-C, and not when the target is gone.
+        let wanted = board.halt != .Failing && (board.halt != .No || !job.stop.load(.Relaxed))
+        if o.replay is .Some(_) && !found.hits.is_empty() && wanted { replay(o, mut job, bases[b], found.hits, list, threads, roots)? }
+        found.dirs.sort_by_key({ d => (d.row, d.at, d.ext) })
+        let v = Values.new(job.reading)
+        for d in found.dirs {
+            if o.max_depth > 0 && depth >= o.max_depth {
+                too_deep += 1
+                continue
+            }
+            d.spell(list, job.reading, mut v)
+            let url = std.bytes.Bytes.new()
+            put_values(bases[b].spec.url, v, .Url, mut url)
+            url.push_str("/FUZZ")
+            let next = Spec { url: url.into_str_lossy(), ..bases[b].spec.clone() }
+            if known.insert(next.url.clone()) { bases.push(base_of(o, next, lists, depth + 1)?) }
+        }
+        found.dirs = []
+        all.add(found)
+        b += 1
+    }
+    if too_deep > 0 && !job.silent { std.sys.Stdio.eprintln("${clear}-recursion-depth ${o.max_depth}: $too_deep directories not scanned") }
+    all
+}
+
+/// Checks that the output file can be written, so a long scan does not end in an error. An existing
+/// file keeps its contents until there are results to replace them.
+priv fn check_output(path: str) needs { std.sys.Fs } fails { Usage } {
+    try {
+        std.sys.Fs.close(std.sys.Fs.open(path, .ReadWriteCreate)?)?
+    } catch { std.sys.IoError { .. } => fail Usage { why: "cannot write $path" } }
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        std.sys.Stdio.eprintln(USAGE)
+        return if args.is_empty() { 2 } else { 0 }
+    }
+    try {
+        provide { std.tasks.PoolTasks } { run(parse(args)?)? }
+    } catch {
+        Usage { why } => {
+            std.sys.Stdio.eprintln("leech: $why")
+            2
+        },
+    }
+}

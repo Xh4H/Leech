@@ -1,0 +1,246 @@
+namespace leech
+
+/// A matching reply, kept for calibration or the output file.
+pub struct Hit {
+    word: Word
+    /// Which of `Run.bases` it was found under.
+    base: u64 = 0
+    reply: Response
+    content_type: str
+    location: str
+    ns: u64
+    /// The name of its file under -od.
+    file: str = ""
+}
+
+@derive(Copy, Eq)
+pub enum Format {
+    Json
+    Csv
+}
+
+/// One request to run the wordlists through: the one given, or one that recursion or sniper mode
+/// added.
+pub struct Base {
+    spec: Spec
+    reading: Reading
+    depth: u64 = 0
+}
+
+/// What the output file says about the run as a whole.
+pub struct Run {
+    command: str
+    bases: Vec<Base>
+    /// The keywords of all lists.
+    keys: Vec<str>
+    at: std.time.Timestamp
+}
+
+/// The value of header `name` in `head`, which holds `Name: value` lines.
+pub fn header_value(head: [u8], name: str) -> str {
+    let n = head.len()
+    let line: u64 = 0
+    while line < n {
+        let stop = std.bytes.find_byte(head, line, n, '\r')
+        let colon = std.bytes.find_byte(head, line, stop, ':')
+        if colon - line == name.len() && std.bytes.eq_ignore_ascii_case(head, line, colon, name) {
+            let out = std.bytes.Bytes.new()
+            if colon + 2 < stop { out.push_bytes(head[colon + 2..stop]) }
+            return out.into_str_lossy()
+        }
+        line = stop + 2
+    }
+    ""
+}
+
+/// Writes nanoseconds the way Go prints a duration, such as `1.25ms`.
+pub fn put_duration(ns: u64, mut out: std.bytes.Bytes) {
+    let (unit, name): (u64, str) = if ns >= 1_000_000_000 { (1_000_000_000, "s") } else if ns >= 1_000_000 { (1_000_000, "ms") } else if ns >= 1000 { (1000, "µs") } else { (1, "ns") }
+    out.push_u64(ns / unit)
+    let rest = ns % unit
+    if rest > 0 {
+        out.push_byte('.')
+        let digit = unit / 10
+        while rest > 0 {
+            out.push_byte('0' + (rest / digit).to_u8())
+            rest = rest % digit
+            digit = digit / 10
+        }
+    }
+    out.push_str(name)
+}
+
+priv fn put_csv(field: [u8], mut out: std.bytes.Bytes) {
+    let quote = field.len() > 0 && field[0] == ' '
+    for c in field { if c == ',' || c == '"' || c == '\r' || c == '\n' { quote = true } }
+    if !quote {
+        out.push_bytes(field)
+        return
+    }
+    out.push_byte('"')
+    for c in field {
+        if c == '"' { out.push_byte('"') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+}
+
+priv fn put_field(mut out: std.bytes.Bytes, name: str, value: [u8]) {
+    out.push_str(name)
+    std.json.push_str_bytes(mut out, value)
+}
+
+priv fn put_number(mut out: std.bytes.Bytes, name: str, value: u64) {
+    out.push_str(name)
+    out.push_u64(value)
+}
+
+/// The output file: every hit in wordlist order, laid out as ffuf does.
+pub fn written(run: Run, format: Format, mut hits: Vec<Hit>, list: [u8]) -> std.bytes.Bytes {
+    hits.sort_by_key({ h => (h.base, h.word.row, h.word.at, h.word.ext) })
+    let out = std.bytes.Bytes.new()
+    if format == .Csv {
+        for key in run.keys {
+            put_csv(key, mut out)
+            out.push_byte(',')
+        }
+        out.push_str("url,redirectlocation,position,status_code,content_length,content_words,content_lines,content_type,duration,resultfile,Ffufhash\n")
+    } else {
+        put_field(mut out, "{\"commandline\":", run.command)
+        put_field(mut out, ",\"time\":", std.time.format_rfc3339(run.at))
+        out.push_str(",\"results\":[")
+    }
+    let url = std.bytes.Bytes.new()
+    let host = std.bytes.Bytes.new()
+    let v = Values.new(run.bases[0].reading)
+    for k in 0..hits.len() {
+        let h = hits[k]
+        let base = run.bases[h.base]
+        if k > 0 && h.base != hits[k - 1].base || k == 0 { v = Values.new(base.reading) }
+        h.word.spell(list, base.reading, mut v)
+        let position = base.reading.position(h.word, list)
+        url.clear()
+        put_values(base.spec.url, v, .Raw, mut url)
+        if format == .Csv {
+            for key in run.keys {
+                for n in 0..v.keys.len() { if v.keys[n] == key { put_csv(v.get(n), mut out) } }
+                out.push_byte(',')
+            }
+            put_csv(url, mut out)
+            out.push_byte(',')
+            put_csv(h.location, mut out)
+            for n in [position, h.reply.status, h.reply.size, h.reply.words, h.reply.lines] { put_number(mut out, ",", n) }
+            out.push_byte(',')
+            put_csv(h.content_type, mut out)
+            out.push_byte(',')
+            put_duration(h.ns, mut out)
+            out.push_str(",${h.file},\n")
+        } else {
+            host.clear()
+            put_values(base.spec.host(), v, .Raw, mut host)
+            out.push_str(if k == 0 { "{\"input\":{" } else { ",{\"input\":{" })
+            for n in 0..v.keys.len() {
+                if n > 0 { out.push_byte(',') }
+                put_field(mut out, "", v.keys[n])
+                put_field(mut out, ":", v.get(n))
+            }
+            put_number(mut out, "},\"position\":", position)
+            put_number(mut out, ",\"status\":", h.reply.status)
+            put_number(mut out, ",\"length\":", h.reply.size)
+            put_number(mut out, ",\"words\":", h.reply.words)
+            put_number(mut out, ",\"lines\":", h.reply.lines)
+            put_field(mut out, ",\"content-type\":", h.content_type)
+            put_field(mut out, ",\"redirectlocation\":", h.location)
+            put_number(mut out, ",\"scraper\":{},\"duration\":", h.ns)
+            put_field(mut out, ",\"resultfile\":", h.file)
+            put_field(mut out, ",\"url\":", url)
+            put_field(mut out, ",\"host\":", host)
+            out.push_byte('}')
+        }
+    }
+    if format == .Json {
+        put_field(mut out, "],\"config\":{\"url\":", run.bases[0].spec.url)
+        put_field(mut out, ",\"method\":", run.bases[0].spec.method)
+        out.push_str("}}\n")
+    }
+    out
+}
+
+/// The progress line and the reasons to stop, which the workers share under a lock.
+pub struct Board {
+    /// Draw it at all.
+    live: bool
+    total: u64
+    done: u64 = 0
+    failed: u64 = 0
+    began: u64
+    shown_at: u64 = 0
+    /// For -sf: stop when nearly every recent reply is a 403.
+    stop_forbidden: bool = false
+    /// Recent replies, and how many of them were 403.
+    recent: u64 = 0
+    forbidden: u64 = 0
+    /// For -se: stop when this many tries in a row fail, or 0.
+    stop_failing: u64 = 0
+    /// For -sa: stop when many recent replies are a 429, too many requests.
+    stop_busy: bool = false
+    busy: u64 = 0
+    /// For -maxtime and -maxtime-job: when to stop, or 0.
+    until: u64 = 0
+    job_until: u64 = 0
+    failing: u64 = 0
+    halt: Halt = .No
+}
+
+/// Why the scan stopped itself.
+@derive(Copy, Eq)
+pub enum Halt {
+    No
+    Forbidden
+    Failing
+    Busy
+    Time
+    /// Only this wordlist pass is over its time.
+    JobTime
+}
+
+/// Below this many replies their statuses say nothing yet, as in ffuf.
+const ENOUGH: u64 = 50
+/// Beyond this many replies the older ones count for less and less, so a block that sets in late
+/// shows too.
+const RECENT: u64 = 2000
+
+/// Decides whether to stop, given the latest counts.
+pub fn Board.judge(mut b: Board, now: u64) {
+    if b.job_until > 0 && now >= b.job_until { b.halt = .JobTime }
+    if b.until > 0 && now >= b.until { b.halt = .Time }
+    if b.stop_busy && b.recent > ENOUGH && b.busy * 100 > b.recent * 20 { b.halt = .Busy }
+    if b.stop_forbidden && b.recent > ENOUGH && b.forbidden * 100 > b.recent * 95 { b.halt = .Forbidden }
+    if b.stop_failing > 0 && b.failing >= b.stop_failing { b.halt = .Failing }
+    while b.recent > RECENT {
+        b.recent = b.recent / 2
+        b.forbidden = b.forbidden / 2
+        b.busy = b.busy / 2
+    }
+}
+
+pub const CLEAR_LINE: str = "\r\x1b[2K"
+
+priv fn put_two(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10 { out.push_byte('0') }
+    out.push_u64(n)
+}
+
+/// Redraws the progress line, a few times a second at most.
+pub fn Board.show(mut b: Board, now: u64) needs { std.sys.Stdio } {
+    if !b.live || now < b.shown_at + 200_000_000 { return }
+    b.shown_at = now
+    let ms = (now - b.began) / 1_000_000
+    let out = std.bytes.Bytes.new()
+    out.push_str("$CLEAR_LINE:: Progress: [${b.done}/${b.total}] :: ${b.done * 1000 / (ms + 1)} req/sec :: Duration: [${ms / 3_600_000}:")
+    put_two(mut out, ms / 60_000 % 60)
+    out.push_byte(':')
+    put_two(mut out, ms / 1000 % 60)
+    out.push_str("] :: Errors: ${b.failed} ::")
+    std.sys.Stdio.write_err_bytes(out) ?? ()
+}

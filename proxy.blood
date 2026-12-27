@@ -1,0 +1,184 @@
+namespace leech
+
+@derive(Copy, Eq)
+pub enum ProxyKind {
+    Http
+    Socks
+}
+
+/// A proxy given with -x or -replay-proxy.
+pub struct Proxy {
+    kind: ProxyKind
+    host: str
+    port: u16
+    user: str
+    password: str
+}
+
+/// Reads `http://user:password@host:port` or the same with `socks5://`.
+pub fn Proxy.parse(url: str) -> Proxy fails { BadRequest } {
+    let sep = url.find("://") ?? 0
+    let kind: ProxyKind = match url[0..sep] {
+        "http" => .Http,
+        "socks5" | "socks5h" => .Socks,
+        "https" => fail BadRequest { why: "leech cannot speak TLS to the proxy itself. A proxy at http:// carries https targets too" },
+        _ => fail BadRequest { why: "a proxy looks like http://host:port or socks5://host:port" },
+    }
+    let rest = url[sep + 3..].clone()
+    if rest.ends_with("/") { rest = rest[0..rest.len() - 1].clone() }
+    let p = Proxy { kind: kind, host: "", port: if kind == .Http { 80 } else { 1080 }, user: "", password: "" }
+    let at = rest.rfind("@") ?? rest.len()
+    if at < rest.len() {
+        let login = rest[0..at].clone()
+        let colon = login.find(":") ?? login.len()
+        p.user = decoded(login[0..colon])
+        if colon < login.len() { p.password = decoded(login[colon + 1..]) }
+        rest = rest[at + 1..].clone()
+    }
+    let colon = rest.find(":") ?? rest.len()
+    p.host = rest[0..colon].clone()
+    if colon < rest.len() {
+        let port = std.num.parse_u64(rest[colon + 1..]) ?? 0
+        if port == 0 || port > 65535 { fail BadRequest { why: "the proxy's port must be 1 to 65535" } }
+        p.port = port.to_u16()
+    }
+    if p.host.is_empty() || p.host.contains("[") || p.host.contains("/") { fail BadRequest { why: "the proxy needs a plain host or host:port" } }
+    if p.user.len() > 255 || p.password.len() > 255 { fail BadRequest { why: "the proxy login is too long" } }
+    p
+}
+
+/// Undoes percent-encoding, which a login needs for `@` and `:`.
+priv fn decoded(text: str) -> str {
+    let raw: [u8] = text
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < raw.len() {
+        if raw[at] == '%' && at + 2 < raw.len() {
+            let high = hex_digit(raw[at + 1])
+            let low = hex_digit(raw[at + 2])
+            if high < 16 && low < 16 {
+                out.push_byte(high * 16 + low)
+                at += 3
+                continue
+            }
+        }
+        out.push_byte(raw[at])
+        at += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The header line that logs in to an HTTP proxy, or nothing without a login.
+pub fn Proxy.login(p: Proxy) -> str {
+    if p.kind != .Http || p.user.is_empty() { return "" }
+    "Proxy-Authorization: Basic ${std.enc.base64_str("${p.user}:${p.password}", .Standard)}\r\n"
+}
+
+/// Whether requests to `to` go through a tunnel. An HTTP proxy takes plain requests as they are.
+pub fn Proxy.tunnels(p: Proxy, to: Origin) -> bool { p.kind == .Socks || to.secure }
+
+/// Where the talk with the proxy stands before a tunnel is up.
+@derive(Copy, Eq)
+pub enum Ask {
+    /// The connection reaches the target.
+    Done
+    Start
+    /// Waiting for the answer to CONNECT.
+    Connect
+    /// SOCKS: waiting to hear how to log in, whether that worked, and whether the target answers.
+    Method
+    Login
+    Reply
+}
+
+pub enum Asked {
+    More
+    Up
+    Refused { why: str }
+}
+
+priv fn put_socks_target(to: Origin, mut tx: std.bytes.Bytes) {
+    for c in [5u8, 1, 0] { tx.push_byte(c) }
+    let four: Vec<u64> = []
+    for part in to.host.split(".") { four.push(if part.len() > 3 { 256 } else { std.num.parse_u64(part) ?? 256 }) }
+    if four.len() == 4 && four.all({ n => n < 256 }) {
+        tx.push_byte(1)
+        for n in four { tx.push_byte(n.to_u8()) }
+    } else {
+        tx.push_byte(3)
+        tx.push_byte(std.num.min(to.host.len(), 255).to_u8())
+        tx.push_str(to.host)
+    }
+    let port = to.port.to_u64()
+    tx.push_byte((port >> 8).to_u8())
+    tx.push_byte((port & 255).to_u8())
+}
+
+/// Takes the talk as far as `rx` allows and writes what to say next to `tx`.
+pub fn Proxy.step(p: Proxy, to: Origin, mut ask: Ask, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes) -> Asked {
+    loop {
+        let n = rx.len()
+        match ask {
+            .Done => return .Up,
+            .Start => if p.kind == .Http {
+                let host = "${to.host}:${to.port}"
+                tx.push_str("CONNECT $host HTTP/1.1\r\nHost: $host\r\n${p.login()}\r\n")
+                ask = .Connect
+            } else {
+                // Version 5, then the ways to log in: not at all, or with a name and password.
+                let ways: [u8] = if p.user.is_empty() { [5, 1, 0] } else { [5, 2, 0, 2] }
+                tx.push_bytes(ways)
+                ask = .Method
+            },
+            .Connect => {
+                let end = std.bytes.find(rx.view_of(), 0, n, HEAD_END)
+                if end == n { return if n > MAX_HEAD { .Refused("it sent no proper answer") } else { .More } }
+                let head = rx.view_of()[0..end]
+                if end < 12 || !std.bytes.starts_with(head, b"HTTP/1.") { return .Refused("it is not an HTTP proxy") }
+                if head[9] != '2' {
+                    let status = std.bytes.Bytes.new()
+                    status.push_bytes(head[9..12])
+                    let status = status.into_str_lossy()
+                    return .Refused(if status == "407" { "it wants a login: http://user:password@host:port" } else { "it answered with status $status" })
+                }
+                rx.consume(end + 4)
+                ask = .Done
+            },
+            .Method => {
+                if n < 2 { return .More }
+                let way = rx.byte(1)
+                if rx.byte(0) != 5 { return .Refused("it is not a SOCKS5 proxy") }
+                rx.consume(2)
+                if way == 0 {
+                    put_socks_target(to, mut tx)
+                    ask = .Reply
+                } else if way == 2 && !p.user.is_empty() {
+                    tx.push_byte(1)
+                    tx.push_byte(p.user.len().to_u8())
+                    tx.push_str(p.user)
+                    tx.push_byte(p.password.len().to_u8())
+                    tx.push_str(p.password)
+                    ask = .Login
+                } else {
+                    return .Refused("it wants a login: socks5://user:password@host:port")
+                }
+            },
+            .Login => {
+                if n < 2 { return .More }
+                if rx.byte(1) != 0 { return .Refused("it rejected the login") }
+                rx.consume(2)
+                put_socks_target(to, mut tx)
+                ask = .Reply
+            },
+            .Reply => {
+                if n < 5 { return .More }
+                if rx.byte(1) != 0 { return .Refused("it cannot reach ${to.host}:${to.port} (SOCKS error ${rx.byte(1)})") }
+                let kind = rx.byte(3)
+                let len: u64 = if kind == 1 { 10 } else if kind == 4 { 22 } else { 7 + rx.byte(4).to_u64() }
+                if n < len { return .More }
+                rx.consume(len)
+                ask = .Done
+            },
+        }
+    }
+}

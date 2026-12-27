@@ -1,0 +1,144 @@
+namespace leech
+
+/// A request as the user wrote it, keywords and all.
+pub struct Spec {
+    url: str
+    method: str
+    headers: Vec<str>
+    body: str
+}
+
+pub fn Spec.uses(s: Spec, key: str) -> bool {
+    s.url.contains(key) || s.method.contains(key) || s.body.contains(key) || s.headers.any({ h => h.contains(key) })
+}
+
+/// The host the target sees: the Host header if there is one, else what the URL says.
+pub fn Spec.host(s: Spec) -> str {
+    for h in s.headers {
+        if header_is(h, "host") { return h[5..].trim().clone() }
+    }
+    let from = (s.url.find("://") ?? 0) + 3
+    let url: [u8] = s.url
+    s.url[from..std.bytes.find_byte3(url, from, url.len(), '/', '?', '#')].clone()
+}
+
+/// Joins the chunks of a chunked body, or returns `.None` when it is not one.
+priv fn unchunked(body: [u8]) -> Option<str> {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let nl = std.bytes.find_byte(body, at, body.len(), '\n')
+        let size: u64 = 0
+        let i = at
+        while i < nl && i - at < 8 && hex_digit(body[i]) < 16 {
+            size = size * 16 + hex_digit(body[i]).to_u64()
+            i += 1
+        }
+        if nl == body.len() || i == at { return .None }
+        if size == 0 { return .Some(out.into_str_lossy()) }
+        if nl + 1 + size > body.len() { return .None }
+        out.push_bytes(body[nl + 1..nl + 1 + size])
+        at = std.bytes.find_byte(body, nl + 1 + size, body.len(), '\n') + 1
+        if at > body.len() { return .None }
+    }
+}
+
+/// Reads a raw request, such as one saved from Burp. Its headers are kept as they are, but for the
+/// ones that frame the body, which leech works out for every word, and `Connection: close`, which
+/// would cost a new connection per word.
+pub fn Spec.from_raw(text: str, proto: str) -> Spec fails { BadRequest } {
+    let raw: [u8] = text
+    let n = raw.len()
+    let nl = std.bytes.find_byte(raw, 0, n, '\n')
+    let line = text[0..nl].trim().split(" ")
+    if nl == n || line.len() < 3 || !line[line.len() - 1].starts_with("HTTP/") {
+        fail BadRequest { why: "the request file must start with a line like 'GET /path HTTP/1.1'" }
+    }
+    let target = std.text.join(line[1..line.len() - 1].to_vec(), " ")
+    let s = Spec { url: "", method: line[0].clone(), headers: [], body: "" }
+    let full = target.starts_with("http://") || target.starts_with("https://")
+    let host = ""
+    let chunked = false
+    let at = nl + 1
+    while at < n {
+        let end = std.bytes.find_byte(raw, at, n, '\n')
+        let h = text[at..end].trim()
+        at = end + 1
+        if h.is_empty() { break }
+        if !h.contains(":") || header_is(h, "content-length") { continue }
+        if header_is(h, "transfer-encoding") {
+            chunked = h.lower().contains("chunked")
+            continue
+        }
+        if header_is(h, "connection") && h.lower().contains("close") {
+            s.headers.push("${h[0..10]}: keep-alive")
+            continue
+        }
+        if header_is(h, "host") {
+            if full { continue }
+            host = h[5..].trim().clone()
+        }
+        s.headers.push(h.clone())
+    }
+    if full {
+        s.url = target
+    } else {
+        if host.is_empty() { fail BadRequest { why: "the request file has no Host header" } }
+        s.url = "$proto://$host$target"
+    }
+    if at < n {
+        // One line break at the end is the editor's.
+        let end = if raw[n - 1] != '\n' { n } else if n - at > 1 && raw[n - 2] == '\r' { n - 2 } else { n - 1 }
+        s.body = text[at..end].clone()
+        if chunked { s.body = unchunked(raw[at..n]) ?? s.body.clone() }
+    }
+    s
+}
+
+const MARK: str = "§"
+
+/// How many `§...§` pairs `text` has.
+priv fn pairs(text: str) -> u64 fails { BadRequest } {
+    let marks = text.split(MARK).len() - 1
+    if marks % 2 != 0 { fail BadRequest { why: "§ has to come in pairs: $text" } }
+    marks / 2
+}
+
+/// Takes the marks out of `text` and puts FUZZ in place of pair number `which`.
+priv fn unmarked(text: str, which: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 0
+    for part in text.split(MARK) {
+        if k % 2 == 1 && k / 2 == which { out.push_str("FUZZ") } else { out.push_str(part) }
+        k += 1
+    }
+    out.into_str_lossy()
+}
+
+/// For sniper mode: one request per marked position, with the other positions as they were.
+pub fn Spec.spread(s: Spec) -> Vec<Spec> fails { BadRequest } {
+    let in_method = pairs(s.method)?
+    let in_url = pairs(s.url)?
+    let in_body = pairs(s.body)?
+    let total = in_method + in_url + in_body
+    for h in s.headers { total += pairs(h)? }
+    if total == 0 { fail BadRequest { why: "sniper mode needs §...§ around each position to fuzz" } }
+    let out: Vec<Spec> = []
+    for k in 0..total {
+        // Position numbers run on from one field to the next. A field's own start is taken off, and
+        // for an earlier field that wraps to a number no pair has.
+        let start = in_method + in_url + in_body
+        let headers: Vec<str> = []
+        for h in s.headers {
+            headers.push(unmarked(h, std.u64.wrapping_sub(k, start)))
+            start += pairs(h)?
+        }
+        out.push(Spec {
+            method: unmarked(s.method, k),
+            url: unmarked(s.url, std.u64.wrapping_sub(k, in_method)),
+            body: unmarked(s.body, std.u64.wrapping_sub(k, in_method + in_url)),
+            headers: headers,
+        })
+    }
+    out
+}

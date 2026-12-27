@@ -1,0 +1,196 @@
+namespace leech
+
+/// A server: what a connection is made to.
+pub struct Origin {
+    secure: bool
+    /// In lower case.
+    host: str
+    port: u16
+}
+
+/// One URL, taken apart. `target` is ready for a request line.
+pub struct Place {
+    origin: Origin
+    target: str
+}
+
+/// A redirected request for one word.
+pub struct Hop {
+    place: Place
+    /// How many redirects led here.
+    count: u64
+    /// Every redirect so far was relative, so a Host header given with -H still applies.
+    given_host: bool
+    /// A 301, 302 or 303 came up: ask with GET (or HEAD) and leave the body out.
+    bodiless: bool
+    /// The target's domain was left, so its cookies and credentials stay behind.
+    bare: bool
+}
+
+/// A word whose redirect leads to a server this worker is not connected to.
+pub struct Away {
+    word: Word
+    hop: Hop
+}
+
+/// As many redirects as ffuf follows.
+pub const MAX_HOPS: u64 = 10
+
+pub fn Origin.same(a: Origin, b: Origin) -> bool { a.secure == b.secure && a.port == b.port && a.host == b.host }
+
+pub fn Origin.authority(o: Origin) -> str {
+    if o.port == (if o.secure { 443 } else { 80 }) { o.host.clone() } else { "${o.host}:${o.port}" }
+}
+
+/// Reads `http://host:port/...` after the scheme. The host ends where the target starts.
+priv fn read_place(secure: bool, rest: [u8]) -> Option<Place> {
+    let n = rest.len()
+    let end = std.bytes.find_byte3(rest, 0, n, '/', '?', '#')
+    let from: u64 = 0
+    for k in 0..end { if rest[k] == '@' { from = k + 1 } }
+    let colon = std.bytes.find_byte(rest, from, end, ':')
+    if from == colon || rest[from] == '[' { return .None }
+    let port: u64 = if secure { 443 } else { 80 }
+    if colon + 1 < end {
+        port = 0
+        for c in rest[colon + 1..end] {
+            if c < '0' || c > '9' || port > 65535 { return .None }
+            port = port * 10 + (c - '0').to_u64()
+        }
+    }
+    if port == 0 || port > 65535 { return .None }
+    let host = std.bytes.Bytes.new()
+    for c in rest[from..colon] {
+        if c <= ' ' || c >= 127 { return .None }
+        host.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    let target = std.bytes.Bytes.new()
+    if end == n || rest[end] != '/' { target.push_byte('/') }
+    target.push_bytes(rest[end..n])
+    .Some(Place { origin: Origin { secure: secure, host: host.into_str_lossy(), port: port.to_u16() }, target: tidy(target) })
+}
+
+/// Drops the fragment, resolves `.` and `..`, and encodes what a request line cannot carry.
+priv fn tidy(raw: [u8]) -> str {
+    let n = std.bytes.find_byte(raw, 0, raw.len(), '#')
+    let path_end = std.bytes.find_byte(raw, 0, n, '?')
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    // Every segment starts with its slash.
+    while at < path_end {
+        let next = std.bytes.find_byte(raw, at + 1, path_end, '/')
+        let part = raw[at + 1..next]
+        let up = part.len() == 2 && part[0] == '.' && part[1] == '.'
+        if up {
+            let back = out.len()
+            while back > 0 {
+                back -= 1
+                if out.byte(back) == '/' { break }
+            }
+            out.truncate(back)
+        }
+        if up || (part.len() == 1 && part[0] == '.') {
+            if next == path_end { out.push_byte('/') }
+        } else {
+            out.push_byte('/')
+            put_encoded(part, mut out)
+        }
+        at = next
+    }
+    put_encoded(raw[path_end..n], mut out)
+    out.into_str_lossy()
+}
+
+priv fn has_prefix(d: [u8], prefix: str) -> bool {
+    d.len() >= prefix.len() && std.bytes.eq_ignore_ascii_case(d, 0, prefix.len(), prefix)
+}
+
+/// Where the Location header `to` leads from `here`, and whether it names a server itself.
+/// `.None` when it is not something leech can request.
+pub fn Place.resolve(here: Place, to: [u8]) -> Option<(Place, bool)> {
+    let n = to.len()
+    if n == 0 { return .None }
+    let full: Option<Place> = if has_prefix(to, "https://") {
+        read_place(true, to[8..n])
+    } else if has_prefix(to, "http://") {
+        read_place(false, to[7..n])
+    } else if has_prefix(to, "//") {
+        read_place(here.origin.secure, to[2..n])
+    } else {
+        let colon = std.bytes.find_byte(to, 0, n, ':')
+        // A colon before any slash ends a scheme, such as `mailto:`.
+        if colon < std.bytes.find_byte3(to, 0, n, '/', '?', '#') { return .None }
+        let old: [u8] = here.target
+        let path_end = std.bytes.find_byte(old, 0, old.len(), '?')
+        let whole = std.bytes.Bytes.new()
+        if to[0] == '?' {
+            whole.push_bytes(old[0..path_end])
+        } else if to[0] == '#' {
+            whole.push_bytes(old)
+        } else if to[0] != '/' {
+            let dir = path_end
+            while dir > 0 && old[dir - 1] != '/' { dir -= 1 }
+            whole.push_bytes(old[0..dir])
+        }
+        whole.push_bytes(to)
+        return .Some((Place { origin: here.origin.clone(), target: tidy(whole) }, false))
+    }
+    let .Some(place) = full else { return .None }
+    .Some((place, true))
+}
+
+/// Whether `to` is `here` with a slash added, which is how servers answer for a directory.
+pub fn Place.is_dir_of(to: Place, here: Place) -> bool {
+    let a: [u8] = to.target
+    let b: [u8] = here.target
+    let n = std.bytes.find_byte(a, 0, a.len(), '?')
+    to.origin.same(here.origin) && n == b.len() + 1 && a[n - 1] == '/' && std.bytes.starts_with(a, b)
+}
+
+/// The request that follows a redirect with `status` to `place`.
+pub fn Hop.after(before: Option<Hop>, t: Template, status: u64, move place: Place, absolute: bool) -> Hop {
+    let home = t.host.lower()
+    let inside = place.origin.host == home || place.origin.host.ends_with(".$home")
+    let next = Hop { place: move place, count: 1, given_host: !absolute, bodiless: status <= 303, bare: !inside }
+    if before is .Some(h) {
+        next.count = h.count + 1
+        next.given_host = next.given_host && h.given_host
+        next.bodiless = next.bodiless || h.bodiless
+        next.bare = next.bare || h.bare
+    }
+    next
+}
+
+/// Appends the whole request to `out`.
+pub fn Hop.render(h: Hop, t: Template, v: Values, mut out: std.bytes.Bytes) {
+    if !h.bodiless { put_values(t.method, v, .Raw, mut out) } else { out.push_str(if t.is_head { "HEAD" } else { "GET" }) }
+    out.push_byte(' ')
+    let passed = !h.place.origin.secure && t.via is .Some(_)
+    if passed { out.push_str("http://${h.place.origin.authority()}") }
+    out.push_str(h.place.target)
+    out.push_str(" HTTP/1.1\r\n")
+    if passed && t.via is .Some(login) { out.push_str(login) }
+    let has_host = false
+    let has_agent = false
+    let has_length = false
+    let has_body = !t.body.is_empty()
+    for line in t.headers {
+        if header_is(line, "host") {
+            if !h.given_host { continue }
+            has_host = true
+        }
+        if h.bare && (header_is(line, "cookie") || header_is(line, "cookie2") || header_is(line, "authorization") || header_is(line, "proxy-authorization") || header_is(line, "www-authenticate")) { continue }
+        if h.bodiless && has_body && (header_is(line, "content-length") || header_is(line, "content-type")) { continue }
+        has_agent = has_agent || header_is(line, "user-agent")
+        has_length = has_length || header_is(line, "content-length")
+        put_values(line, v, .Raw, mut out)
+        out.push_str("\r\n")
+    }
+    if !has_host { out.push_str("Host: ${h.place.origin.authority()}\r\n") }
+    if !has_agent { out.push_str("User-Agent: leech/0.1\r\n") }
+    let body = std.bytes.Bytes.new()
+    if has_body && !h.bodiless { put_values(t.body, v, .Raw, mut body) }
+    if body.len() > 0 && !has_length { out.push_str("Content-Length: ${body.len()}\r\n") }
+    out.push_str("\r\n")
+    out.push_bytes(body)
+}
