@@ -335,7 +335,9 @@ def far(tmp, args, low, high, orderly=False):
                     buf += d
                     *reqs, buf = buf.split(b"\r\n\r\n")
                     deep[0] = max(deep[0], len(reqs))
-                    time.sleep(0.005 * len(reqs) if orderly else 0.02)
+                    # One sleep for them all would make a batch faster where timers run late.
+                    for _ in reqs if orderly else [0]:
+                        time.sleep(0.005 if orderly else 0.02)
                     seen.extend(q.split(b" ")[1][1:].decode() for q in reqs)
                     c.sendall(b"".join(HIT if q.split(b" ")[1].endswith(b"7") else MISS % b"" for q in reqs))
                 except OSError:
@@ -1057,7 +1059,7 @@ def main():
             results += [f.result() for f in more]
         # These watch the clock, so they run without the crowd above.
         with ThreadPoolExecutor(3) as pool:
-            timed = [pool.submit(far, tmp, [], 1, 1), pool.submit(far, tmp, ["-p", "auto"], 8, 16), pool.submit(far, tmp, ["-p", "auto"], 1, 2, True), pool.submit(rate, tmp, ["-p", "auto"]), pool.submit(rate, tmp, []), pool.submit(rate, tmp, ["-threads", "3"]), pool.submit(rate, tmp, ["-p", "4", *ca], leaf), pool.submit(rate, tmp, ["-http2", *ca], new, "h2 plain"), pool.submit(cut_short, tmp, ["-maxtime-job", "1"]), pool.submit(cut_short, tmp, ["-maxtime-job", "1", "-maxtime", "2"]), pool.submit(idle, tmp), pool.submit(stopped, tmp, signal.SIGINT), pool.submit(stopped, tmp, signal.SIGTERM), pool.submit(progress, tmp)]
+            timed = [pool.submit(far, tmp, [], 1, 1), pool.submit(far, tmp, ["-p", "auto"], 8, 16), pool.submit(far, tmp, ["-p", "auto"], 1, 4, True), pool.submit(rate, tmp, ["-p", "auto"]), pool.submit(rate, tmp, []), pool.submit(rate, tmp, ["-threads", "3"]), pool.submit(rate, tmp, ["-p", "4", *ca], leaf), pool.submit(rate, tmp, ["-http2", *ca], new, "h2 plain"), pool.submit(cut_short, tmp, ["-maxtime-job", "1"]), pool.submit(cut_short, tmp, ["-maxtime-job", "1", "-maxtime", "2"]), pool.submit(idle, tmp), pool.submit(stopped, tmp, signal.SIGINT), pool.submit(stopped, tmp, signal.SIGTERM), pool.submit(progress, tmp)]
             results += [f.result() for f in timed]
     bad = [(n, why) for n, why in results if why]
     for n, why in bad:
