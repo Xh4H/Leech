@@ -248,7 +248,8 @@
         "flags",
         "exit_codes",
         "stopped",
-        "tips"
+        "tips",
+        "errors"
       ],
       "properties": {
         "schema": {
@@ -332,6 +333,13 @@
             "type": "string"
           },
           "description": "What the code of a tip can be."
+        },
+        "errors": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "What error.code can be."
         }
       }
     },
@@ -374,6 +382,51 @@
             "method": {
               "type": "string",
               "description": "The method."
+            }
+          }
+        }
+      }
+    },
+    "error": {
+      "type": "object",
+      "description": "The last line on stderr with -json when the exit code is 2.",
+      "required": [
+        "schema",
+        "error"
+      ],
+      "properties": {
+        "schema": {
+          "const": 1,
+          "description": "The version of this schema."
+        },
+        "error": {
+          "type": "object",
+          "description": "What went wrong.",
+          "required": [
+            "code",
+            "text"
+          ],
+          "properties": {
+            "code": {
+              "type": "string",
+              "enum": [
+                "usage",
+                "file",
+                "out_of_scope",
+                "unresolved",
+                "unreachable",
+                "proxy",
+                "certificate",
+                "tls",
+                "throttled",
+                "budget",
+                "internal"
+              ],
+              "description": "usage: correct the command line. file: a file cannot be read or written. out_of_scope: -scope forbids the target. unresolved: a host has no address. unreachable: nothing accepts the connection. proxy: the proxy cannot be used. certificate: the target's certificate is not trusted. tls: no TLS connection for another reason. throttled, budget: stopped during -ac. internal: leech or the system failed, and any results are incomplete."
+            },
+            "text": {
+              "type": "string",
+              "description": "For people. It can change between versions."
             }
           }
         }

@@ -42,7 +42,15 @@ With `-json`, the last line on stderr is a JSON object with the totals:
 {"schema":1,"replies":6000,"hits":600,"failed":0,"ms":6703,"pipeline":1,"sent_again":0,"paused_ms":0,"bytes":1127400,"out_of_scope":0,"stopped":"","tips":[{"code":"waiting","text":"a reply took 22 ms on average, ...","try":"-p auto"}]}
 ```
 
-`stopped` is empty after a whole scan, and otherwise `interrupted`, `throttled` (see [Going easy on the target](#going-easy-on-the-target)) or the flag that ended it, such as `-sf`. `pipeline` is the most requests that were in flight on one connection. `sent_again` counts requests repeated after a pause, `paused_ms` is how long those pauses were in all, `bytes` is what went over the wire both ways, and `out_of_scope` counts redirects that `-scope` kept leech from following. With `-s` this line is left out unless words failed or the scan stopped early. Exit codes: 0 done, 1 leech stopped itself, 2 it could not run or finish (with the reason in plain text), 130 interrupted.
+`stopped` is empty after a whole scan, and otherwise `interrupted`, `throttled` (see [Going easy on the target](#going-easy-on-the-target)) or the flag that ended it, such as `-sf`. `pipeline` is the most requests that were in flight on one connection. `sent_again` counts requests repeated after a pause, `paused_ms` is how long those pauses were in all, `bytes` is what went over the wire both ways, and `out_of_scope` counts redirects that `-scope` kept leech from following. With `-s` this line is left out unless words failed or the scan stopped early. Exit codes: 0 done, 1 leech stopped itself, 2 it could not run or finish, 130 interrupted.
+
+With exit code 2 the last line says why instead. `code` is a fixed name and `text` is for people:
+
+```json
+{"schema":1,"error":{"code":"unreachable","text":"cannot connect to 127.0.0.1:1"}}
+```
+
+The codes are `usage` for a command line to correct, `file`, `out_of_scope`, `unresolved`, `unreachable`, `proxy`, `certificate`, `tls`, `throttled` and `budget` when that happened during `-ac`, and `internal`.
 
 Without `-json` the tips are lines on stderr that start with `tip: `. There are three at most, none after a scan that went well, and `-s` turns them off:
 
@@ -95,7 +103,7 @@ Replies packed with gzip, deflate, Brotli or zstd are unpacked before they are m
 
 ## Saving results
 
-`-o FILE` writes the hits as JSON, or as CSV with `-of csv`, with ffuf's field names and in wordlist order. Ctrl-C stops the scan and still writes what was found. JSON files include the command line. In it `***` stands for cookies given with `-b`, proxy logins, and headers whose name suggests a secret, such as `Authorization` or `X-Api-Key`. Secrets in `-u` and `-d`, and the requests that `-od` saves, are kept as they are.
+`-o FILE` writes the hits as JSON, or as CSV with `-of csv`, with ffuf's field names and in wordlist order. Ctrl-C stops the scan and still writes what was found. The file is written at the end of the scan and put in place whole: until then an older one stays as it was, also if leech is killed. Links, devices such as `/dev/stdout`, and files in a folder you cannot write to are written directly instead. JSON files include the command line. In it `***` stands for cookies given with `-b`, proxy logins, and headers whose name suggests a secret, such as `Authorization` or `X-Api-Key`. Secrets in `-u` and `-d`, and the requests that `-od` saves, are kept as they are.
 
 `-od DIR` keeps the request and the reply of every match, up to 5 MiB of its body, in a file of its own, named as ffuf does. The name is in the `resultfile` field of `-o`. `-v` prints the full URL, the redirect target and that file with every match, and `-c` colours matches by status.
 

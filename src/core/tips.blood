@@ -86,6 +86,15 @@ pub fn Outcome.tips(o: Outcome) -> Vec<Tip> {
     out
 }
 
+/// Why leech could not run or finish, as a JSON object.
+pub fn put_error(code: str, why: str, mut out: std.bytes.Bytes) {
+    out.push_str("{\"schema\":$SCHEMA,\"error\":{\"code\":")
+    std.json.push_str(mut out, code)
+    out.push_str(",\"text\":")
+    std.json.push_str(mut out, why)
+    out.push_str("}}\n")
+}
+
 /// The end of a run in one JSON object.
 pub fn put_summary(s: Stats, ns: u64, paused: u64, stopped: str, tips: Vec<Tip>, mut out: std.bytes.Bytes) {
     out.push_str("{\"schema\":$SCHEMA,\"replies\":${s.replies},\"hits\":${s.hits},\"failed\":${s.failed},\"ms\":${ns / 1_000_000},\"pipeline\":${s.depth},\"sent_again\":${s.put_back},\"paused_ms\":${paused / 1_000_000},\"bytes\":${s.bytes},\"out_of_scope\":${s.outside},\"stopped\":")

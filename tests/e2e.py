@@ -2,7 +2,7 @@
 
   blood build -o bin/leech && python3 tests/e2e.py
 """
-import base64, csv, gzip, hashlib, json, os, pty, re, signal, socket, ssl, subprocess, sys, tempfile, threading, time, zlib
+import base64, csv, gzip, hashlib, json, os, pty, re, resource, signal, socket, ssl, subprocess, sys, tempfile, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -1038,6 +1038,9 @@ def described():
         if f'version: "{end["version"]}"' not in f.read():
             problem = problem or f"version {end['version']}"
     totals = SCHEMA["$defs"]["totals"]["properties"]
+    codes = SCHEMA["$defs"]["error"]["properties"]["error"]["properties"]["code"]["enum"]
+    if set(end["errors"]) != set(codes) or set(re.findall(r'(?:code: |code: str = |\{ )"([a-z_]+)"', text)) - set(codes):
+        problem = problem or "errors differ from the schema"
     if end["stopped"] != totals["stopped"]["enum"] or end["tips"] != totals["tips"]["items"]["properties"]["code"]["enum"]:
         problem = problem or "stopped or tips differ from the schema"
     shown = subprocess.run([LEECH, "-h"], capture_output=True, text=True, timeout=45).stderr
@@ -1053,6 +1056,63 @@ def budgeted(tmp, args, code, most, ctx=None, mode="plain", words=600):
     hits = sorted(json.loads(l)["input"]["FUZZ"] for l in p.stdout.splitlines())
     ok = p.returncode == code and len(sent) == most and end["replies"] == most and end["stopped"] == ("-maxreq" if code else "") and hits == sorted(w for w in sent if w.endswith("7"))
     return f"{' '.join(args)} {mode}", None if ok else f"exit {p.returncode}, {len(sent)} sent, {len(hits)} hits, {p.stderr}"
+
+
+def failing(tmp, code, args, ctx=None):
+    """With -json, exit code 2 ends stderr with an object that says why, and stdout stays empty."""
+    p, log = scan(tmp, "plain", "a7", "-json", *args, ctx=ctx)
+    end = json.loads(p.stderr.splitlines()[-1])
+    ok = p.returncode == 2 and not p.stdout and not log and not wrong(end, "error") and end["error"]["code"] == code
+    return f"error {code} {' '.join(args)}", None if ok else f"exit {p.returncode}: {p.stderr}"
+
+
+def kept(tmp, how):
+    """The -o file is whole, new or old, whatever happens, and keeps its permissions."""
+    d = tempfile.mkdtemp(dir=tmp)
+    path, old = f"{d}/o", "old " * 5000
+    if how != "new":
+        with open(f"{d}/real" if how == "link" else path, "w") as f:
+            f.write(old)
+        os.chmod(f.name, 0o600)
+    if how == "link":
+        os.symlink("real", path)
+    if how == "dangling":
+        os.remove(path)
+        os.symlink("real", path)
+    if how == "closed":
+        os.chmod(d, 0o500)
+    s, port, _ = serve("rich", None)
+    limit = (lambda: resource.setrlimit(resource.RLIMIT_FSIZE, (9000, 9000))) if how in ("full", "crash") else None
+    cmd = [LEECH, "-s", "-u", f"http://127.0.0.1:{port}/FUZZ", "-w", "-", "-mr", "secret", "-o", path]
+    if how == "killed":
+        p = subprocess.Popen([*cmd, "-rate", "100"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        p.stdin.write("\n".join(WORDS))
+        p.stdin.close()
+        time.sleep(0.7)
+        p.kill()
+        p.wait()
+        p.stderr.close()
+    else:
+        # Past the limit, a write fails, or ends the process where the signal is not ignored.
+        p = subprocess.run(cmd, input="\n".join(WORDS), capture_output=True, text=True, timeout=45, preexec_fn=limit, restore_signals=how != "full")
+    s.close()
+    os.chmod(d, 0o700)
+    with open(path) as f:
+        text = f.read()
+    mode, names = os.stat(path).st_mode & 0o777, sorted(os.listdir(d))
+    if how in ("full", "crash", "killed"):
+        ok = p.returncode == {"full": 2, "crash": -signal.SIGXFSZ, "killed": -9}[how] and text == old and (names == ["o"] or how == "crash")
+    else:
+        ok = p.returncode == 0 and len(json.loads(text)["results"]) == len(WANT) and names == (["o", "real"] if how in ("link", "dangling") else ["o"]) and os.path.islink(path) == (how in ("link", "dangling"))
+    ok = ok and (how in ("new", "dangling") or mode == 0o600)
+    return f"-o {how}", None if ok else f"exit {p.returncode}, {len(text)} bytes, mode {mode:o}, {names}, {p.stderr if how != 'killed' else ''}"
+
+
+def piped(tmp):
+    """-o /dev/stdout works, after the matches."""
+    p, _ = scan(tmp, "plain", "a7", "-o", "/dev/stdout")
+    first, _, rest = p.stdout.partition("\n")
+    return "-o /dev/stdout", None if p.returncode == 0 and first == "a7" and len(json.loads(rest)["results"]) == 1 else f"exit {p.returncode}: {p.stdout} {p.stderr}"
 
 
 def metered(tmp, args, ctx=None):
@@ -1220,6 +1280,9 @@ def main():
             ]
             more += [pool.submit(scoped, tmp, *one) for one in (("localhost", 0, False), ("localhost,127.0.0.1", 0, True), ("127.0.0.0/8", 0, True), ("*.localhost,10.0.0.0/8", 2, False, "localhost", "localhost is outside -scope"), ("localhost", 2, False, "127.0.0.1", "127.0.0.1 is outside -scope"))]
             more += [pool.submit(rehearsed, tmp, *one) for one in (([], 4), (["-ic", "-e", ".php,.bak", "-ac"], 15), (["-ic", "-r", "-rate", "1"], 3, True), (["-maxreq", "2"], 4))]
+            more.append(pool.submit(piped, tmp))
+            more += [pool.submit(kept, tmp, how) for how in ("new", "old", "link", "dangling", "closed", "full", "crash", "killed")]
+            more += [pool.submit(failing, tmp, *one) for one in (("usage", ["-nope", "x"]), ("usage", ["-mr", "("]), ("file", ["-o", "/nowhere/x"]), ("file", ["-request", "/nowhere"]), ("out_of_scope", ["-scope", "a.test"]), ("proxy", ["-x", "http://127.0.0.1:1"]), ("unreachable", ["-u", "http://127.0.0.1:1/FUZZ"]), ("unresolved", ["-u", "http://nope.invalid/FUZZ"]), ("certificate", [], leaf))]
             more += [pool.submit(described), pool.submit(metered, tmp, []), pool.submit(metered, tmp, ["-threads", "3", *ca], leaf), pool.submit(refused, tmp, ["-maxdata", "5X"], "-maxdata needs"), pool.submit(refused, tmp, ["-ac", "-maxreq", "3"], "stopped by -maxreq during -ac")]
             more += [pool.submit(budgeted, tmp, *one) for one in ((["-maxreq", "250"], 1, 250), (["-maxreq", "250", "-p", "8", "-threads", "3"], 1, 250), (["-maxreq", "250", "-rate", "2000"], 1, 250), (["-maxreq", "600"], 0, 600), (["-maxreq", "250", "-http2", *ca], 1, 250, new, "h2 plain"))]
             more += [pool.submit(redacted, tmp), pool.submit(refused, tmp, ["-scope", "10.0.0.0/33"], "not an address block"), pool.submit(refused, tmp, ["-dry-run", "-scope", "a.test"], "outside -scope")]

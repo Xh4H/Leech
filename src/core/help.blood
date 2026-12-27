@@ -142,6 +142,8 @@ pub fn help_json() -> std.bytes.Bytes {
     put_list(mut out, stops)
     out.push_str(",\"tips\":")
     put_list(mut out, ["words_failed", "rate_limited", "blocked", "mostly_same_size", "mostly_matches", "waiting"])
+    out.push_str(",\"errors\":")
+    put_list(mut out, ["usage", "file", "out_of_scope", "unresolved", "unreachable", "proxy", "certificate", "tls", "throttled", "budget", "internal"])
     out.push_str("}\n")
     out
 }

@@ -1,7 +1,10 @@
 namespace leech
 
+/// Why leech cannot run or finish.
 struct Usage {
     why: str
+    /// A fixed name for programs, one of those in `help_json`. This one is for a command line to correct.
+    code: str = "usage"
 }
 
 struct Options {
@@ -312,7 +315,7 @@ priv fn trusted(o: Options) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoo
     if o.insecure { return tls.TrustStore.unchecked() }
     try {
         if o.cacert.is_empty() { tls.TrustStore.system()? } else { tls.TrustStore.from_pem(std.sys.Fs.read(o.cacert)?)? }
-    } catch { _ => fail Usage { why: if o.cacert.is_empty() { "cannot load the system certificates" } else { "cannot read certificates from ${o.cacert}" } } }
+    } catch { _ => fail Usage { code: "file", why: if o.cacert.is_empty() { "cannot load the system certificates" } else { "cannot read certificates from ${o.cacert}" } } }
 }
 
 /// Runs one handshake on `fd`, so a TLS problem is one clear error and not a failure per word.
@@ -399,16 +402,16 @@ priv fn reach(origin: Origin, o: Options, proxy: Option<Proxy>, roots: std.sync.
     let (dialed, port) = if proxy is .Some(p) { (p.host.clone(), p.port) } else { (host.clone(), origin.port) }
     let name = tls_name(origin)?
     let verdict = o.scope.judge(host)
-    if verdict == .Outside { fail Usage { why: "$host is outside -scope" } }
-    if verdict == .ByAddress && proxy is .Some(_) { fail Usage { why: "the proxy looks up $host, so -scope cannot check its address. Add the name to -scope" } }
+    if verdict == .Outside { fail Usage { code: "out_of_scope", why: "$host is outside -scope" } }
+    if verdict == .ByAddress && proxy is .Some(_) { fail Usage { code: "out_of_scope", why: "the proxy looks up $host, so -scope cannot check its address. Add the name to -scope" } }
     let addrs = try {
         std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(dialed)?, port)?
     } catch {
-        _ => fail Usage { why: "cannot resolve $dialed" },
+        _ => fail Usage { code: "unresolved", why: "cannot resolve $dialed" },
     }
     if verdict == .ByAddress {
         addrs = addrs.filter { a => o.scope.has_address(a.ip()) }
-        if addrs.is_empty() { fail Usage { why: "$host is outside -scope" } }
+        if addrs.is_empty() { fail Usage { code: "out_of_scope", why: "$host is outside -scope" } }
     }
     for a in addrs {
         for old in [false, true] {
@@ -424,24 +427,24 @@ priv fn reach(origin: Origin, o: Options, proxy: Option<Proxy>, roots: std.sync.
                     std.tasks.Timeout {} => .Some("it did not answer in time"),
                     std.sys.IoError { .. } => .Some("the connection broke"),
                 }
-                if wrong is .Some(why) { fail Usage { why: "cannot use the proxy $dialed:$port: $why" } }
+                if wrong is .Some(why) { fail Usage { code: "proxy", why: "cannot use the proxy $dialed:$port: $why" } }
             }
             let .Some(n) = name else { return Way { addr: a } }
             let offer: Vec<str> = if o.h2 { ["h2", "http/1.1"] } else { ["http/1.1"] }
             let shaken: Result<bool, tls.Error> = try {
                 with_timeout(std.time.seconds(o.timeout.to_i64())) { .Ok(try_handshake(fd, n, roots, old, offer)?) }
             } catch {
-                std.tasks.Timeout {} => fail Usage { why: "the TLS handshake with $host timed out" },
+                std.tasks.Timeout {} => fail Usage { code: "tls", why: "the TLS handshake with $host timed out" },
                 std.sys.IoError { .. } => .Err(tls.Error.Truncated { at: .ServerHello }),
                 e => .Err(e),
             }
             match shaken {
                 .Ok(h2) => return Way { addr: a, old_tls: old, h2: h2 },
-                .Err(e) => if old || !may_be_old(e) { fail Usage { why: "cannot use $host: ${tls_problem(e)}" } },
+                .Err(e) => if old || !may_be_old(e) { fail Usage { code: if e is .Cert { .. } { "certificate" } else { "tls" }, why: "cannot use $host: ${tls_problem(e)}" } },
             }
         }
     }
-    fail Usage { why: "cannot connect to ${if proxy is .Some(_) { "the proxy " } else { "" }}$dialed:$port" }
+    fail Usage { code: if proxy is .Some(_) { "proxy" } else { "unreachable" }, why: "cannot connect to ${if proxy is .Some(_) { "the proxy " } else { "" }}$dialed:$port" }
 }
 
 priv fn load(path: str) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
@@ -452,7 +455,7 @@ priv fn load(path: str) -> std.ReadMap needs { std.sys.Fs, std.sys.Stdio } fails
             std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
         }
     } catch {
-        std.sys.IoError { .. } => fail Usage { why: "cannot read wordlist $path" },
+        std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot read wordlist $path" },
     }
 }
 
@@ -463,8 +466,8 @@ priv fn request(o: Options) -> Spec needs { std.sys.Fs } fails { Usage } {
         return Spec { url: o.url.clone(), method: method, headers: o.headers.clone(), body: o.body.clone() }
     }
     let text = try { std.sys.Fs.read_text(o.request)? } catch {
-        std.sys.IoError { .. } => fail Usage { why: "cannot read request file ${o.request}" },
-        std.Malformed { .. } => fail Usage { why: "request file ${o.request} is not UTF-8 text" },
+        std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot read request file ${o.request}" },
+        std.Malformed { .. } => fail Usage { code: "file", why: "request file ${o.request} is not UTF-8 text" },
     }
     let s = try { Spec.from_raw(text, o.proto)? } catch { BadRequest { why } => fail Usage { why } }
     if !o.url.is_empty() { s.url = o.url.clone() }
@@ -518,7 +521,7 @@ priv fn run(o: Options) -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.Tls
     map.close() ?? ()
     match done {
         .Ok(finished) => finished,
-        .Err(e) => fail Usage { why: e.why },
+        .Err(e) => fail e,
     }
 }
 
@@ -564,14 +567,14 @@ priv fn launch(o: Options, specs: Vec<Spec>, list: [u8], lists: Vec<List>) -> u8
     std.sync.Shared.release(move roots)
     match done {
         .Ok(finished) => finished,
-        .Err(e) => fail Usage { why: e.why },
+        .Err(e) => fail e,
     }
 }
 
 /// Says what a scan would send, for -dry-run.
 priv fn rehearse(o: Options, bases: Vec<Base>, origin: Origin) -> u8 needs { std.sys.Stdio } fails { Usage } {
     for b in bases { let _ = compiled(b, o.proxy)? }
-    if o.scope.judge(origin.host) == .Outside { fail Usage { why: "${origin.host} is outside -scope" } }
+    if o.scope.judge(origin.host) == .Outside { fail Usage { code: "out_of_scope", why: "${origin.host} is outside -scope" } }
     let n: u64 = if o.calibrate { PROBE_GROUPS * 2 } else { 0 }
     for b in bases { n += b.reading.total() }
     let more = o.follow || o.recursion != .Off || o.replay is .Some(_)
@@ -641,7 +644,7 @@ priv fn chase(o: Options, mut job: Job, list: [u8], mut board: Board, threads: u
         try {
             job.aim(reach(job.origin, o, o.proxy, roots)?)
             all.add(crew(job, list, mut board, threads, roots)?)
-        } catch { Usage { why } => {
+        } catch { Usage { why, .. } => {
             all.stats.failed += job.seeds.len()
             board.done += job.seeds.len()
             board.failed += job.seeds.len()
@@ -660,7 +663,7 @@ priv fn probe_words() -> std.bytes.Bytes needs { std.sys.Random } fails { Usage 
     for prefix in ["admin", ".htaccess", ""] {
         for size in [16u64, 8u64] {
             out.push_str(prefix)
-            let noise = try { std.sys.Random.bytes(size)? } catch { std.os.Errno { .. } => fail Usage { why: "no random numbers for -ac" } }
+            let noise = try { std.sys.Random.bytes(size)? } catch { std.os.Errno { .. } => fail Usage { code: "internal", why: "no random numbers for -ac" } }
             for b in noise { out.push_byte('a' + b % 26) }
             out.push_byte('\n')
         }
@@ -676,7 +679,7 @@ priv fn scan(o: Options, move template: Template, move bases: Vec<Base>, list: [
     if !o.dir.is_empty() {
         try {
             std.sys.Fs.make_dir_all(o.dir)?
-        } catch { std.sys.IoError { .. } => fail Usage { why: "cannot create ${o.dir}" } }
+        } catch { std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot create ${o.dir}" } }
     }
     let room = std.os.nofile_soft_limit()
     let conns = std.num.min(o.conns, if room > 64 { room - 32 } else { 32 })
@@ -753,9 +756,9 @@ priv fn calibrate(o: Options, mut job: Job, list: [u8], roots: std.sync.Shared<t
     let reading = std.mem.replace(mut job.reading, Reading { lists: probes, skip_comments: false, lockstep: true, rows: PROBE_GROUPS * 2 })
     let board = Board { live: false, total: 0, began: 0 }
     let report = pass(o, mut job, words, mut board, 1, roots)?
-    if report.broke { fail Usage { why: "a worker stopped early during -ac" } }
-    if job.stop.load(.Relaxed) && job.over() is .Some(h) { fail Usage { why: "stopped by ${h.name()} during -ac" } }
-    if board.halt == .Throttled { fail Usage { why: too_busy(board) } }
+    if report.broke { fail Usage { code: "internal", why: "a worker stopped early during -ac" } }
+    if job.stop.load(.Relaxed) && job.over() is .Some(h) { fail Usage { code: "budget", why: "stopped by ${h.name()} during -ac" } }
+    if board.halt == .Throttled { fail Usage { code: "throttled", why: too_busy(board) } }
     for g in 0..PROBE_GROUPS {
         let group: Vec<Response> = []
         for p in report.hits { if p.word.row / 2 == g { group.push(p.reply) } }
@@ -787,13 +790,13 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         stop_failing: if o.stop_failing { std.num.max(2 * threads * job.most_conns, 50) } else { 0 },
     }
     let at = std.sys.Clock.wall()
-    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => fail Usage { why: "cannot watch for Ctrl-C" } }
+    let signals = try { std.sys.Signals.open([.Int, .Term])? } catch { std.sys.IoError { .. } => fail Usage { code: "internal", why: "cannot watch for Ctrl-C" } }
     if std.sys.Signals.poll_fd(signals) is .Some(fd) { job.stop_fd = fd.raw_fd() }
     let done = try sweep(o, mut job, mut bases, list, lists, mut board, threads, roots)
     std.sys.Signals.close(move signals) ?? ()
     let all = match done {
         .Ok(found) => found,
-        .Err(e) => fail Usage { why: e.why },
+        .Err(e) => fail e,
     }
     let ns = std.perf.now_ns() - began
     if board.halt == .No && job.over() is .Some(h) { board.halt = h }
@@ -804,7 +807,7 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
         let keys: Vec<str> = []
         for l in lists { keys.push(l.key.clone()) }
         let file = written(Run { command: o.command.clone(), bases: move bases, keys: keys, at: at }, o.format, mut all.hits, list)
-        try { std.sys.Fs.write(o.output, file.into_vec())? } catch { std.sys.IoError { .. } => fail Usage { why: "cannot write ${o.output}" } }
+        try { save(o.output, file)? } catch { std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot write ${o.output}" } }
     }
     if !o.silent || sum.failed > 0 || (o.json && !finished) {
         let tips = if o.silent { [] } else {
@@ -833,7 +836,7 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
             for t in tips { std.sys.Stdio.eprintln("tip: ${t.text}") }
         }
     }
-    if all.broke { fail Usage { why: "a worker stopped early, so the results are incomplete" } }
+    if all.broke { fail Usage { code: "internal", why: "a worker stopped early, so the results are incomplete" } }
     // The JSON totals say why it stopped.
     if o.json && !finished { return if board.halt == .No { 130 } else { 1 } }
     match board.halt {
@@ -875,7 +878,7 @@ priv fn fuzz(o: Options, mut job: Job, move bases: Vec<Base>, list: [u8], lists:
 /// Sends the requests behind `hits` once more, through -replay-proxy, and leaves `job` as it was.
 priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8], threads: u64, roots: std.sync.Shared<tls.TrustStore>) needs { std.sys.Fs, std.sys.Clock, std.sys.Dns, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks } fails { Usage } {
     let clear: str = if job.live { CLEAR_LINE } else { "" }
-    let found: Option<Way> = try { .Some(reach(job.origin, o, o.replay, roots)?) } catch { Usage { why } => {
+    let found: Option<Way> = try { .Some(reach(job.origin, o, o.replay, roots)?) } catch { Usage { why, .. } => {
         std.sys.Stdio.eprintln("${clear}leech: ${hits.len()} matches not replayed: $why")
         .None
     } }
@@ -910,7 +913,7 @@ priv fn replay(o: Options, mut job: Job, base: Base, hits: Vec<Hit>, list: [u8],
         .Ok(r) => if r.stats.replies < hits.len() {
             std.sys.Stdio.eprintln("${clear}leech: ${hits.len() - r.stats.replies} of ${hits.len()} matches did not get through the replay proxy")
         },
-        .Err(e) => fail Usage { why: e.why },
+        .Err(e) => fail e,
     }
 }
 
@@ -968,12 +971,30 @@ priv fn sweep(o: Options, mut job: Job, mut bases: Vec<Base>, list: [u8], lists:
     all
 }
 
+/// Whether `path` is a link, a device or the like, and not a file or nothing.
+priv fn is_special(path: str) -> bool needs { std.sys.Fs } {
+    try { !(std.sys.Fs.lstat(path)?.kind is .File) } catch { std.sys.IoError { .. } => false }
+}
+
 /// Checks that the output file can be written, so a long scan does not end in an error. An existing
 /// file keeps its contents until there are results to replace them.
 priv fn check_output(path: str) needs { std.sys.Fs } fails { Usage } {
     try {
-        std.sys.Fs.close(std.sys.Fs.open(path, .ReadWriteCreate)?)?
-    } catch { std.sys.IoError { .. } => fail Usage { why: "cannot write $path" } }
+        std.sys.Fs.close(std.sys.Fs.open(path, .Append)?)?
+    } catch { std.sys.IoError { .. } => fail Usage { code: "file", why: "cannot write $path" } }
+}
+
+/// Writes the output file. `Fs.write` puts a new file in place of the old one, so that it is never
+/// half written. That would cut a link and cannot work for a device or in a folder that takes no
+/// new files, so there it is written directly.
+priv fn save(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_special(path) {
+        let wrote = try std.sys.Fs.write(path, bytes.to_vec())
+        if wrote is .Err(e) { if !(e.kind is .Denied) { fail e } } else { return }
+    }
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
 }
 
 pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Env, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.os.Libc } {
@@ -989,8 +1010,14 @@ pub fn main() -> u8 needs { std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std
     try {
         provide { std.tasks.PoolTasks } { run(parse(args)?)? }
     } catch {
-        Usage { why } => {
-            std.sys.Stdio.eprintln("leech: $why")
+        Usage { why, code } => {
+            if args.contains("-json") {
+                let line = std.bytes.Bytes.new()
+                put_error(code, why, mut line)
+                std.sys.Stdio.write_err_bytes(line) ?? ()
+            } else {
+                std.sys.Stdio.eprintln("leech: $why")
+            }
             2
         },
     }
