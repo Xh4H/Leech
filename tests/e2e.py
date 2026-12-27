@@ -5,6 +5,7 @@
 import base64, csv, gzip, hashlib, json, os, pty, re, signal, socket, ssl, subprocess, sys, tempfile, threading, time, zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import islice
 
 # Python lets 5 connections wait. Linux makes any more than that try again after a second.
 ThreadingHTTPServer.request_queue_size = 256
@@ -18,6 +19,8 @@ WANT = sorted(w for w in WORDS if w.endswith("7"))
 
 def talk_h2(c, mode, log):
     """An HTTP/2 server that uses every freedom the protocol gives it, or breaks down, by `mode`."""
+    # Send tiny flow-control updates promptly, even when the previous frame is awaiting an ACK.
+    c.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     frame = lambda kind, flags, sid, body=b"": len(body).to_bytes(3, "big") + bytes([kind, flags]) + sid.to_bytes(4, "big") + body
     field = lambda name, value: b"\0" + bytes([len(name)]) + name + bytes([len(value)]) + value
     buf, asked, bodies, answered, known, left, told = b"", [], {}, 0, False, False, False
@@ -169,16 +172,28 @@ def talk(c, mode, context, log):
         c.close()
 
 
+def connections(listener):
+    # Closing a socket from another thread need not wake a blocking accept on Linux.
+    try:
+        listener.settimeout(0.2)
+    except OSError:
+        return  # The test already closed its listener.
+    while listener.fileno() != -1:
+        try:
+            client, _ = listener.accept()
+        except socket.timeout:
+            continue
+        except OSError:
+            return
+        yield client
+
+
 def serve(mode, context):
     s = socket.create_server(("127.0.0.1", 0), backlog=512)
     log = []
 
     def loop():
-        while True:
-            try:
-                c, _ = s.accept()
-            except OSError:
-                return
+        for c in connections(s):
             threading.Thread(target=talk, args=(c, mode, context, log), daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
@@ -443,7 +458,22 @@ def refused(tmp, args, why):
     return f"refused {' '.join(args)}", None if p.returncode == 2 and why in p.stderr and not p.stdout else f"exit {p.returncode}: {p.stderr.strip()}"
 
 
-class Site(ThreadingHTTPServer):
+class LocalServer(ThreadingHTTPServer):
+    """Run a loopback fixture for the duration of a with block."""
+
+    def __enter__(self):
+        # shutdown() waits for the next poll. The default adds up to 0.5 s per fixture.
+        self.worker = threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+        self.worker.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.shutdown()
+        self.worker.join()
+        self.server_close()
+
+
+class Site(LocalServer):
     """A site with redirects and directories. `peer` is the URL of another one."""
 
     daemon_threads = True
@@ -482,7 +512,6 @@ class Site(ThreadingHTTPServer):
         if ctx:
             self.socket = ctx.wrap_socket(self.socket, server_side=True)
         self.url = f"{'https://localhost' if ctx else 'http://127.0.0.1'}:{self.server_address[1]}"
-        threading.Thread(target=self.serve_forever, daemon=True).start()
 
     def handle_error(self, *_):
         pass
@@ -499,9 +528,8 @@ def visit(tmp, site, words, *args):
 
 
 def followed(tmp, args, ctx=None):
-    peer = Site(ctx=ctx)
-    site = Site(peer.url)
-    p = visit(tmp, site, JUMPS, "-r", "-b", "id=FUZZ", "-b", "k=v", "-d", "x=FUZZ", "-mc", "all", *args)
+    with Site(ctx=ctx) as peer, Site(peer.url) as site:
+        p = visit(tmp, site, JUMPS, "-r", "-b", "id=FUZZ", "-b", "k=v", "-d", "x=FUZZ", "-mc", "all", *args)
     got = {l.split()[0]: int(re.search(r"Status: (\d+)", l)[1]) for l in p.stdout.splitlines()}
     want = {"ok": 200, "rel": 200, "perm": 200, "seen": 200, "two": 200, "away": 200, "bounce": 200, "mail": 302, "bare": 302, "unmod": 304, "none": 404}
     # The method and body survive 307 and 308 only, and cookies stay with the first host.
@@ -514,35 +542,32 @@ def followed(tmp, args, ctx=None):
     ok = ok and far == {("GET", "/ok", host, "id=away; k=v" if same_host else None, ""), ("POST", "/two", host, "id=bounce; k=v" if same_host else None, "x=bounce"),
                         ("GET", "/rel", host, "id=bounce; k=v" if same_host else None, ""), ("GET", "/ok?from=rel", host, "id=bounce; k=v" if same_host else None, "")}
     ok = ok and sum(1 for r in site.log if r[1] == "/loop") == 11
-    peer.shutdown(), site.shutdown()
     return f"-r {' '.join(args[:4])} {'to https' if ctx else ''}", None if ok else f"{got} {p.stderr} {far}"
 
 
 def recursed(tmp, args, want, extra=("adm", "users", "deep", "a b", "file", "nope")):
-    site = Site()
-    path = f"{tmp}/rec-{site.server_address[1]}"
-    p = visit(tmp, site, extra, "-recursion", "-o", path, *args)
+    with Site() as site:
+        path = f"{tmp}/rec-{site.server_address[1]}"
+        p = visit(tmp, site, extra, "-recursion", "-o", path, *args)
     with open(path) as f:
         rows = [r["url"][len(site.url):] + f"#{r['position']}" for r in json.load(f)["results"]]
     twice = len(site.log) - len(set(site.log))
-    site.shutdown()
     return f"-recursion {' '.join(args)}", None if rows == want and p.returncode == 0 and not twice else f"{rows}, {twice} repeated, {p.stderr}"
 
 
 def listed(tmp, name, lists, args, want, rows=None):
     """Runs several wordlists against a site that logs every request. `want` is what it should see."""
-    site = Site()
-    d = tempfile.mkdtemp(dir=tmp)
-    flags = []
-    for key, words in lists:
-        with open(f"{d}/{key}", "w") as f:
-            f.write("\n".join(words) + "\n")
-        flags += ["-w", f"{d}/{key}:{key}" if key != "FUZZ" else f"{d}/{key}"]
-    with open(f"{d}/req", "w", newline="") as f:
-        f.write(RAW.replace("HOST", site.url[7:]))
-    args = [a.replace("SITE", site.url).replace("REQ", f"{d}/req") for a in args]
-    p = subprocess.run([LEECH, "-s", *flags, "-mc", "all", "-o", f"{d}/out", *args], capture_output=True, text=True, timeout=60)
-    site.shutdown()
+    with Site() as site:
+        d = tempfile.mkdtemp(dir=tmp)
+        flags = []
+        for key, words in lists:
+            with open(f"{d}/{key}", "w") as f:
+                f.write("\n".join(words) + "\n")
+            flags += ["-w", f"{d}/{key}:{key}" if key != "FUZZ" else f"{d}/{key}"]
+        with open(f"{d}/req", "w", newline="") as f:
+            f.write(RAW.replace("HOST", site.url[7:]))
+        args = [a.replace("SITE", site.url).replace("REQ", f"{d}/req") for a in args]
+        p = subprocess.run([LEECH, "-s", *flags, "-mc", "all", "-o", f"{d}/out", *args], capture_output=True, text=True, timeout=60)
     got = sorted((m, u, c, b) for m, u, _, c, b in site.log)
     with open(f"{d}/out") as f:
         saved = [(*r["input"].values(), r["position"]) for r in json.load(f)["results"]]
@@ -609,14 +634,12 @@ def unpacked(tmp, coding, connection="keep-alive", *args):
                 h.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
             h.wfile.write(b"0\r\n\r\n")
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    host = f"127.0.0.1:{server.server_address[1]}"
-    d = tempfile.mkdtemp(dir=tmp)
-    with open(f"{d}/req", "w", newline="") as f:
-        f.write(SAVED.replace("HOST", host).replace("CODING", coding).replace("CONNECTION", connection))
-    p = subprocess.run([LEECH, "-request", f"{d}/req", "-request-proto", "http", "-w", "-", "-t", "2", "-mr", "secret of time</title>", *args], input="".join(f"w{i}\n" for i in range(60)), capture_output=True, text=True, timeout=60)
-    server.shutdown()
+    with LocalServer(("127.0.0.1", 0), Handler) as server:
+        host = f"127.0.0.1:{server.server_address[1]}"
+        d = tempfile.mkdtemp(dir=tmp)
+        with open(f"{d}/req", "w", newline="") as f:
+            f.write(SAVED.replace("HOST", host).replace("CODING", coding).replace("CONNECTION", connection))
+        p = subprocess.run([LEECH, "-request", f"{d}/req", "-request-proto", "http", "-w", "-", "-t", "2", "-mr", "secret of time</title>", *args], input="".join(f"w{i}\n" for i in range(60)), capture_output=True, text=True, timeout=60)
     size = f"Size: {len(PAGE)}, Words: {PAGE.count(b' ') + 1}, Lines: {PAGE.count(10) + 1},"
     want = [f"Host: {host}", f"accept-encoding: {coding}", "Connection: keep-alive", "TE: trailers", "Keep-Alive: 300", "Proxy-Connection: keep-alive", "X-Odd: two  spaces"]
     problem = None
@@ -639,11 +662,7 @@ class Proxy:
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
-        while True:
-            try:
-                c, _ = self.server.accept()
-            except OSError:
-                return
+        for c in connections(self.server):
             threading.Thread(target=self.serve, args=(c,), daemon=True).start()
 
     def serve(self, c):
@@ -717,19 +736,8 @@ class Proxy:
 
 def proxied(tmp, kind, ctx=None, login=False, args=()):
     """Every word goes through the proxy, and the hits are the same as without."""
-    proxy, log = Proxy(login), []
-    server = socket.create_server(("127.0.0.1", 0), backlog=256)
-    port = server.getsockname()[1]
-
-    def accept():
-        while True:
-            try:
-                c, _ = server.accept()
-            except OSError:
-                return
-            threading.Thread(target=talk, args=(c, "plain", ctx, log), daemon=True).start()
-
-    threading.Thread(target=accept, daemon=True).start()
+    proxy = Proxy(login)
+    server, port, log = serve("plain", ctx)
     host = f"localhost:{port}" if ctx else f"127.0.0.1:{port}"
     url = f"{'https' if ctx else 'http'}://{host}/FUZZ"
     words = [w for w in WORDS if len(w) < 5]
@@ -747,13 +755,12 @@ def proxied(tmp, kind, ctx=None, login=False, args=()):
 
 def replayed(tmp, kind, args=(), ctx=None):
     """The matches, and nothing else, go out again through the replay proxy, just as they first did."""
-    proxy, site = Proxy(), Site(ctx=ctx)
-    d = tempfile.mkdtemp(dir=tmp)
-    with open(f"{d}/w", "w") as f:
-        f.write("adm\nok\nrel\nnope\nfile\nusers\n" + "".join(f"x{i}\n" for i in range(200)))
-    p = subprocess.run([LEECH, "-s", "-u", f"{site.url}/FUZZ", "-w", f"{d}/w", "-b", "v=FUZZ", "-replay-proxy", f"{kind}://127.0.0.1:{proxy.port}", *args], capture_output=True, text=True, timeout=60)
-    site.shutdown()
-    proxy.server.close()
+    proxy = Proxy()
+    with proxy.server, Site(ctx=ctx) as site:
+        d = tempfile.mkdtemp(dir=tmp)
+        with open(f"{d}/w", "w") as f:
+            f.write("adm\nok\nrel\nnope\nfile\nusers\n" + "".join(f"x{i}\n" for i in range(200)))
+        p = subprocess.run([LEECH, "-s", "-u", f"{site.url}/FUZZ", "-w", f"{d}/w", "-b", "v=FUZZ", "-replay-proxy", f"{kind}://127.0.0.1:{proxy.port}", *args], capture_output=True, text=True, timeout=60)
     recursing = "-recursion" in args
     want = ["/adm", "/file", "/ok", "/rel"] + (["/adm/file", "/adm/ok", "/adm/users"] if recursing else [])
     paths = [u for _, u, *_ in site.log]
@@ -768,9 +775,9 @@ def replayed(tmp, kind, args=(), ctx=None):
 
 def shown(tmp, args=()):
     """-v, -c and -od: the block of lines per hit, its colour, and its file."""
-    site, d = Site(), tempfile.mkdtemp(dir=tmp)
-    p = subprocess.run([LEECH, "-u", f"{site.url}/FUZZ", "-w", "-", "-b", "v=FUZZ", "-mc", "200,302,404", "-v", "-c", "-od", f"{d}/a/b", "-o", f"{d}/out", *args], input="ok\nrel\nx y\n", capture_output=True, text=True, timeout=60)
-    site.shutdown()
+    d = tempfile.mkdtemp(dir=tmp)
+    with Site() as site:
+        p = subprocess.run([LEECH, "-u", f"{site.url}/FUZZ", "-w", "-", "-b", "v=FUZZ", "-mc", "200,302,404", "-v", "-c", "-od", f"{d}/a/b", "-o", f"{d}/out", *args], input="ok\nrel\nx y\n", capture_output=True, text=True, timeout=60)
     with open(f"{d}/out") as f:
         rows = {r["input"]["FUZZ"]: r for r in json.load(f)["results"]}
     blocks, problem = {b.split("* FUZZ: ")[1]: b for b in p.stdout.split("\n\n") if b}, None
@@ -829,11 +836,8 @@ def bent(tmp, where, args, ctx):
             pass
 
     def loop():
-        while True:
-            try:
-                threading.Thread(target=join, args=(relay.accept()[0],), daemon=True).start()
-            except OSError:
-                return
+        for client in connections(relay):
+            threading.Thread(target=join, args=(client,), daemon=True).start()
 
     threading.Thread(target=loop, daemon=True).start()
     p = subprocess.run([LEECH, "-u", f"https://localhost:{relay.getsockname()[1]}/FUZZ", "-w", "-", *args], input="a7\nb\n", capture_output=True, text=True, timeout=60)
@@ -853,9 +857,8 @@ def downgraded(tmp, ctx, args):
     server = socket.create_server(("127.0.0.1", 0), backlog=64)
 
     def loop():
-        for n in range(99):
+        for n, c in enumerate(islice(connections(server), 99)):
             try:
-                c, _ = server.accept()
                 if n == 0:
                     c.recv(4096)
                     c.sendall(b"\x15\x03\x03\0\x02\x02\x46")
@@ -899,12 +902,10 @@ def halted(tmp, mode, args, code, why, low, high):
             h.send_header("Content-Length", "0")
             h.end_headers()
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.handle_error = lambda *_: None
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    d = tempfile.mkdtemp(dir=tmp)
-    p = subprocess.run([LEECH, "-u", f"http://127.0.0.1:{server.server_address[1]}/FUZZ", "-w", "-", "-t", "10", "-o", f"{d}/o", *args], input="".join(f"w{i}\n" for i in range(12000)), capture_output=True, text=True, timeout=60)
-    server.shutdown()
+    with LocalServer(("127.0.0.1", 0), Handler) as server:
+        server.handle_error = lambda *_: None
+        d = tempfile.mkdtemp(dir=tmp)
+        p = subprocess.run([LEECH, "-u", f"http://127.0.0.1:{server.server_address[1]}/FUZZ", "-w", "-", "-t", "10", "-o", f"{d}/o", *args], input="".join(f"w{i}\n" for i in range(12000)), capture_output=True, text=True, timeout=60)
     with open(f"{d}/o") as f:
         saved = len(json.load(f)["results"])
     ok = p.returncode == code and why in p.stderr and low <= seen[0] <= high and saved == len(p.stdout.splitlines())
@@ -926,13 +927,11 @@ def cut_short(tmp, args):
             h.send_header("Content-Length", "0")
             h.end_headers()
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.handle_error = lambda *_: None
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    d, began = tempfile.mkdtemp(dir=tmp), time.monotonic()
-    p = subprocess.run([LEECH, "-u", f"http://127.0.0.1:{server.server_address[1]}/FUZZ", "-w", "-", "-t", "10", "-recursion", "-o", f"{d}/o", *args], input="dir\n" + "".join(f"w{i}\n" for i in range(20000)), capture_output=True, text=True, timeout=60)
-    took = time.monotonic() - began
-    server.shutdown()
+    with LocalServer(("127.0.0.1", 0), Handler) as server:
+        server.handle_error = lambda *_: None
+        d, began = tempfile.mkdtemp(dir=tmp), time.monotonic()
+        p = subprocess.run([LEECH, "-u", f"http://127.0.0.1:{server.server_address[1]}/FUZZ", "-w", "-", "-t", "10", "-recursion", "-o", f"{d}/o", *args], input="dir\n" + "".join(f"w{i}\n" for i in range(20000)), capture_output=True, text=True, timeout=60)
+        took = time.monotonic() - began
     with open(f"{d}/o") as f:
         urls = [r["url"].split("/", 3)[3] for r in json.load(f)["results"]]
     whole = "-maxtime" in args
