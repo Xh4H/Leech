@@ -10,7 +10,7 @@ Use local test servers and synthetic data for examples. Remove private hostnames
 
 ## Local checks
 
-Expand **Build from source** in the [install section](README.md#install) on Linux or macOS. The end-to-end suite also needs Python 3.9+, a Unix terminal interface and the OpenSSL 3.4+ CLI. On macOS, check that `openssl version` reports OpenSSL 3.4 or newer.
+Follow the [source build instructions](docs/installation.md#build-from-source) on Linux or macOS. The end-to-end suite also needs Python 3.9+, a Unix terminal interface and the OpenSSL 3.4+ CLI. On macOS, check that `openssl version` reports OpenSSL 3.4 or newer.
 
 Run the checks from the repository root. Rebuild before running the end-to-end suite because it uses the local `bin/leech` executable.
 
@@ -26,11 +26,11 @@ Address any new lint findings in the project code. Ignore findings in the genera
 
 ## Making a change
 
-- Start with the [repository layout](README.md#repository-layout). Keep Blood sources and unit tests under `src/`, which shares one namespace and must be free of symlinks.
+- Start with the [repository layout](docs/development.md#repository-layout). Keep Blood sources and unit tests under `src/`, which shares one namespace and must be free of symlinks.
 - Cover pure logic in [the unit suite](src/leech_tests.blood). Add a local [end-to-end case](tests/e2e.py) for changes to user-visible behaviour. Include malformed input when changing a parser.
-- Keep the CLI help and README in sync. For documentation changes, check the links and preview the Markdown.
-- For changes to the engine, HTTP or transport code, compare against the previous build using the [macOS benchmark](README.md#benchmark). Report medians and confirm the request and result counts agree.
-- Follow the [TLS update instructions](README.md#the-tls-copy) for vendored changes. Edit the patch and regenerate the copy together.
+- Keep the CLI help, [option reference](docs/cli.md) and README in sync. For documentation changes, check the links and preview the Markdown.
+- For changes to the engine, HTTP or transport code, compare against the previous build using the [macOS benchmark](docs/benchmarks.md#reproducing-the-local-tests). Report medians and confirm the request and result counts agree.
+- Follow the [TLS update instructions](docs/development.md#the-tls-copy) for vendored changes. Edit the patch and regenerate the copy together.
 
 ## Opening a pull request
 
