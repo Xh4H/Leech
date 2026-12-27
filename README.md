@@ -85,6 +85,8 @@ leech does not read `HTTP_PROXY`, and it cannot use a proxy that itself needs ht
 
 `-http2` uses HTTP/2 if an https server offers it, and HTTP/1.1 otherwise. As many requests are under way at a time as before, `-t` times `-p`, but up to 32 of them share a connection. That needs few connections and is faster on a near or fast target. On a distant or lossy line, few connections can be slower than many, because one lost packet holds up everything that shares its connection. Raise `-p` there.
 
+The HTTP/2 client is leech's own ([src/http/h2/](src/http/h2/)) and, like the TLS code, it is unaudited.
+
 ## HTTPS
 
 leech uses Blood's own TLS 1.3 library, which is unaudited, and its own TLS 1.2 client on top of that library's parts ([tls12.blood](src/transport/tls12.blood)), which is unaudited too.
