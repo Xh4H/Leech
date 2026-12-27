@@ -1,12 +1,23 @@
 # leech
 
-A small, fast web fuzzer written in [Blood](https://github.com/anomalyco/blood). It uses ffuf's flags for the common cases. This is an MVP: it speaks HTTP/1.1 over plain TCP, and HTTP/1.1 and HTTP/2 over TLS 1.3 and 1.2. It is tested on macOS and Linux, both arm64.
+A small, fast web fuzzer written in [Blood](https://github.com/anomalyco/blood). It uses ffuf's flags for the common cases. This is an MVP: it speaks HTTP/1.1 over plain TCP, and HTTP/1.1 and HTTP/2 over TLS 1.3 and 1.2. It is tested on macOS (arm64) and Linux (x86-64 and arm64).
 
 Only scan systems you have permission to test.
+
+## Install
+
+Take the archive for your system from the [releases](https://github.com/Xh4H/Leech/releases) and unpack it. The macOS one needs macOS 15 or newer on Apple silicon. The Linux ones need glibc 2.34 or newer, as in Ubuntu 22.04 and Debian 12. The macOS binary is not notarized, so if you download it with a browser, run `xattr -d com.apple.quarantine leech` before the first start.
+
+To build it yourself, install Blood 0.0.25 and run:
 
 ```sh
 blood pkg fetch
 blood build -o bin/leech
+```
+
+## Use
+
+```sh
 bin/leech -u http://host/FUZZ -w words.txt
 bin/leech -u http://host/ -H 'Host: FUZZ.example.com' -w subs.txt -fs 153
 bin/leech -u http://host/FUZZ -w words.txt -ic -e .php,.bak -ac -rate 200
