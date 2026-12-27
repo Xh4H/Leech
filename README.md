@@ -155,3 +155,7 @@ The aim is to cover what people use most in ffuf, gobuster and feroxbuster, with
 ## The TLS copy
 
 `vendor/tls` is Blood's `pkg/tls` with `vendor/tls.patch`, which adds the switch behind `-k`. When you move to a new Blood release, rebuild it with `vendor/update-tls.sh VERSION` and run the tests. If the patch no longer applies, the script stops and leaves the old copy in place.
+
+## Licence
+
+MIT, see `LICENSE`. `vendor/tls` is part of Blood and has its own MIT licence.
