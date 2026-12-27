@@ -976,6 +976,8 @@ def throttled(tmp, mode, args=(), waits=1):
         began = time.monotonic()
         p = subprocess.run([LEECH, "-json", "-u", f"http://127.0.0.1:{server.server_address[1]}/FUZZ", "-w", "-", "-t", "8", *args], input="\n".join(WORDS[:600]), capture_output=True, text=True, timeout=45)
         took = time.monotonic() - began
+        if mode == "always":
+            time.sleep(0.2)  # A request sent after the decision to stop may still be on its way.
     end, hits = json.loads(p.stderr.splitlines()[-1]), sorted(json.loads(l)["input"]["FUZZ"] for l in p.stdout.splitlines())
     refused, answered = [w for _, w, no in log if no], sorted(w for _, w, no in log if not no)
     if mode == "always":

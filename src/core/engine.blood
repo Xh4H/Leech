@@ -307,7 +307,7 @@ priv fn recv_some(fd: i32, mut rx: std.bytes.Bytes) -> Io needs { std.os.Libc } 
 
 priv fn Worker.has_work(w: Worker) -> bool { !w.spent && (!w.drained || w.retries.len() > 0) }
 
-priv fn Worker.may_send(w: Worker, job: Job) -> bool { w.now >= w.hold && (job.gap_ns == 0 || w.now >= w.next_at) }
+priv fn Worker.may_send(w: Worker, job: Job) -> bool { w.now >= w.hold && !w.quit && (job.gap_ns == 0 || w.now >= w.next_at) }
 
 /// The next word to send, or `.None` when none is left or it is not time yet.
 priv fn Worker.next_word(mut w: Worker, job: Job, list: [u8]) -> Option<Word> {
