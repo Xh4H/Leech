@@ -1,6 +1,6 @@
 # leech
 
-A web fuzzer written in [Blood](https://github.com/anomalyco/blood) that aims to be the fastest and lightest one, with ffuf's flags. `README.md` documents behaviour, limits and benchmarks. The layout is under "Repository layout" there.
+A web fuzzer written in [Blood](https://github.com/anomalyco/blood) that aims to be the fastest and lightest one, with ffuf's flags. Start with the [documentation index](docs/README.md) for behaviour, limits and benchmarks. See the [repository layout](docs/development.md#repository-layout) for source and test locations.
 
 ## Rules
 
@@ -32,7 +32,7 @@ python3 tests/e2e.py
 
 - New behaviour needs a case in `tests/e2e.py`, which runs the real binary against local servers, including broken ones. Use `src/leech_tests.blood` for parsers and pure logic.
 - After touching `src/core/engine.blood`, `src/http/` or `src/transport/`, time it against the previous build: `python3 bench/run.py` (macOS only). Rivals come from `PATH`: `brew install ffuf feroxbuster gobuster`. Interleave runs, report medians, and check that every word was sent and every hit came back.
-- Update the flag table in `src/core/help.blood` and the README with any flag change, and `schema/v1.json` with any change to the JSON output.
+- Update the flag table in `src/core/help.blood` and the [CLI reference](docs/cli.md) with any flag change, and `schema/v1.json` with any change to the JSON output.
 
 ## How it works
 

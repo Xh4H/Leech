@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a reproducible problem with Leech or its documentation.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For suspected vulnerabilities, follow the [security policy](https://github.com/Xh4H/Leech/security/policy).
+        Remove credentials, cookies, private hostnames and personal data from anything you share.
+  - type: input
+    id: version
+    attributes:
+      label: Leech version
+      description: Give the release tag or commit you tested.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Operating system and CPU
+      placeholder: Ubuntu 22.04 on x86_64
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce this?
+      description: Use a local test case with synthetic data. For documentation issues, link to the relevant section.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+      description: A short, redacted error message is usually more useful than a full log.
+    validations:
+      required: true
