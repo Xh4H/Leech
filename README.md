@@ -2,13 +2,25 @@
 
 Leech is a lightweight web fuzzer for Linux and macOS, written in [Blood](https://github.com/anomalyco/blood). It uses familiar ffuf flags and can stream results as JSON.
 
-[Download](#install) · [Usage](#use) · [JSON output](#for-scripts-and-llm-agents) · [Benchmarks](#benchmark) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Agent quickstart](#agent-quickstart) · [Download](#install) · [Usage](#use) · [JSON output](#for-scripts-and-llm-agents) · [Benchmarks](#benchmark) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 Leech is in early development. Only test systems you own or have permission to test.
 
+## Agent quickstart
+
+Choose your [Linux or macOS download](#install), verify its checksum and extract the archive. From the folder containing `leech`, run this line in Bash or Zsh to install or update Leech for the current user, add it to this shell's PATH and print help.
+
+```sh
+mkdir -p "$HOME/.local/bin" && install -m 755 ./leech "$HOME/.local/bin/leech" && export PATH="$HOME/.local/bin:$PATH" && leech -h
+```
+
+If your agent starts a fresh shell for each command, use `"$HOME/.local/bin/leech" -h` or set PATH in the agent's environment. For future interactive shells, add `export PATH="$HOME/.local/bin:$PATH"` once to `~/.bashrc` or `~/.zshrc`.
+
+The help check makes no network requests. See the [agent setup guide](https://leech.run/docs/#agents) for PATH details and [JSON output and exit codes](#for-scripts-and-llm-agents) for automation.
+
 ## Install
 
-**No Blood installation or compiler required.** Choose a prebuilt archive from the [latest release](https://github.com/Xh4H/Leech/releases/latest). Sign in to GitHub with an account that has access to this repository.
+**No GitHub account, Blood installation or compiler required.** These downloads track the [latest release](https://github.com/Xh4H/Leech/releases/latest).
 
 | System | Processor | Download |
 | --- | --- | --- |
@@ -17,7 +29,7 @@ Leech is in early development. Only test systems you own or have permission to t
 | macOS 15+ | Apple silicon | [leech-macos-arm64.tar.gz](https://github.com/Xh4H/Leech/releases/latest/download/leech-macos-arm64.tar.gz) |
 
 1. Compare the archive's SHA-256 digest with its entry in [SHA256SUMS.txt](https://github.com/Xh4H/Leech/releases/latest/download/SHA256SUMS.txt) from the same release. Use `sha256sum` on Linux or `shasum -a 256` on macOS.
-2. Extract the archive and open the resulting folder. Run `./leech -h` to check the executable. In the examples below, use `./leech` in place of `bin/leech`.
+2. Extract the archive and open the resulting folder. Follow the [agent quickstart](#agent-quickstart) to add Leech to PATH, or run `./leech -h` directly from that folder.
 
 Ubuntu 22.04 and Debian 12 meet the Linux requirement. The macOS build is not notarized. If Gatekeeper blocks it, review [Apple's guidance](https://support.apple.com/en-us/102445) before proceeding.
 
@@ -36,6 +48,8 @@ See [Contributing](CONTRIBUTING.md) for the test dependencies and checks.
 </details>
 
 ## Use
+
+The examples use the source build at `bin/leech`. If you installed Leech on PATH, use `leech` instead.
 
 ```sh
 bin/leech -u http://host/FUZZ -w words.txt
