@@ -24,14 +24,14 @@ Blood is pre-alpha and looks like Rust but is not. Before writing any, read `~/.
 
 ```sh
 blood --all-errors check
-blood build -o bin/leech                # the end-to-end tests use this binary, so build first
+blood build -o bin/leech                # the end-to-end tests and the benchmark use this binary, so build first
 blood test
 blood lint                              # ignore findings in vendor/
 python3 tests/e2e.py
 ```
 
 - New behaviour needs a case in `tests/e2e.py`, which runs the real binary against local servers, including broken ones. Use `src/leech_tests.blood` for parsers and pure logic.
-- After touching `src/core/engine.blood`, `src/http/` or `src/transport/`, time it against the previous build: `python3 bench/run.py` (macOS only). Interleave runs, report medians, and check that every word was sent and every hit came back.
+- After touching `src/core/engine.blood`, `src/http/` or `src/transport/`, time it against the previous build: `python3 bench/run.py` (macOS only). Rivals come from `PATH`: `brew install ffuf feroxbuster gobuster`. Interleave runs, report medians, and check that every word was sent and every hit came back.
 - Update the usage text in `src/main.blood` and the README with any flag change.
 
 ## How it works
