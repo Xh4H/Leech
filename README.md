@@ -6,13 +6,32 @@ Leech is a lightweight web fuzzer for Linux and macOS, written in [Blood](https:
 
 ## Agent quickstart
 
+**Copy this prompt into your coding agent.**
+
+```text
+Install Leech for my account from https://github.com/Xh4H/Leech/releases/latest
+Choose the archive for my OS and CPU. Before extracting it, verify its
+SHA-256 against SHA256SUMS.txt from the same release. Stop if there is
+no compatible archive or the checksum cannot be verified.
+Install the binary in ~/.local/bin and add that directory to PATH.
+Verify with leech -h and report the release tag and executable path.
+Do not run a scan.
+```
+
+<details>
+<summary>Install manually in Bash or Zsh</summary>
+
 [Download and verify the archive](#install) for your machine. Extract it, open the folder containing `leech` and run this in Bash or Zsh. It installs Leech for your user, updates PATH for this shell and prints help.
 
 ```sh
 mkdir -p "$HOME/.local/bin" && install -m 755 ./leech "$HOME/.local/bin/leech" && export PATH="$HOME/.local/bin:$PATH" && leech -h
 ```
 
-If each command starts a new shell, use `"$HOME/.local/bin/leech" -h` or [save PATH for future sessions](docs/installation.md#path-for-new-shells). See [JSON output and exit codes](docs/output.md) for automation.
+If each command starts a new shell, use `"$HOME/.local/bin/leech" -h` or [save PATH for future sessions](docs/installation.md#path-for-new-shells).
+
+</details>
+
+[Installation guide](docs/installation.md) · [JSON output and exit codes](docs/output.md)
 
 ## Benchmark
 
